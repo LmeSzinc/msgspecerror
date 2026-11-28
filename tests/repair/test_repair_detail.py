@@ -10,6 +10,8 @@ The flag is one-directional, as the detail family's is:
 `loc_resolved is True` promises every segment addresses the input;
 `loc_resolved is False` promises nothing.
 """
+from typing import Dict
+
 import msgspec
 import pytest
 from msgspec import UNSET, Struct
@@ -97,7 +99,7 @@ class TestTheRepairFamilyCollectsDetails:
 
     def test_a_dict_placeholder_becomes_the_key_it_found(self):
         """The walk names the entry, so no placeholder is left in the location."""
-        result, errors = load_json_with_default(b'{"m": {"k": "bad"}}', dict[str, dict[str, int]])
+        result, errors = load_json_with_default(b'{"m": {"k": "bad"}}', Dict[str, Dict[str, int]])
 
         assert result == {'m': {}}
         error = errors[0]

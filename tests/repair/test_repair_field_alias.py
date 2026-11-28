@@ -15,7 +15,7 @@ dict value placeholder and the second is a real name. Reading the name as a
 placeholder deletes the whole entry `k` instead of the unknown key, which is
 silent data loss, so the two are told apart by the error type.
 """
-from typing import Dict
+from typing import Dict, List
 
 import msgspec
 import pytest
@@ -270,7 +270,7 @@ class TestPlaceholderNameInsideDictEntry:
     @pytest.mark.parametrize('name', NAMES)
     def test_unknown_field_inside_a_list_item(self, name):
         payload = msgspec.json.encode([{name: 1}])
-        result, errors = load_json_with_default(payload, list[StrictKeep])
+        result, errors = load_json_with_default(payload, List[StrictKeep])
         assert result == [StrictKeep(keep='default')]
         assert [e.loc for e in errors] == [(0, name)]
 
