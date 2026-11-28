@@ -754,6 +754,7 @@ All `ErrorType` enum members and their corresponding error message formats. `<Pa
   - `"Input rejected: a msgspec.Raw field can not be built from an in-memory object"` — `convert` can not build a `msgspec.Raw` field from a decoded object
   - `"Input rejected: a msgspec.Raw field can not be built from a decoded object"` — this msgspec refuses a `Raw` instance, the object can not be rebuilt
   - `"Input rejected: the error location conflicts with the model"` — an unknown-field location names a key the model declares, so the path was built from the message text and no repair can be based on it
+  - `"Input rejected: the same location failed again after it was repaired"` — a repair wrote a value that passed validation into one location, and the same error came back there, so the location is not where the error comes from
 - Triggered by: The msgspecerror auto-repair loop cannot fix the input, or the input cannot be judged at all (`convert_with_error_detail` on a model with a `msgspec.Raw` field and no other error, or a value msgpack cannot encode at such a field), see 5.4
 - Note: This type is internal to msgspecerror; msgspec itself never produces this error
 

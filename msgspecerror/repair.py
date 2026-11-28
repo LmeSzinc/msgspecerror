@@ -965,7 +965,11 @@ def _handle_obj_repair(
     # bytes at such a field, so an error it reports there is a real one.
     from_convert = codec is None
     collected_errors = []
-    rejected_msg = 'Input rejected: too many repair cycles'
+    # The locations a repair has already written, as `(error type, location)`.
+    # The location is the one the caller's data has, so a removal never lands
+    # here twice and a repeat means the write did not address the error.
+    repaired_locations = set()
+    rejected_msg = const.MSG_REPAIR_EXHAUSTED
     for _ in range(const.MAXIMUM_REPAIR):
         if not const.MSGSPEC_0_19_PLUS and from_convert and error.ctx.may_raw_rejection:
             # msgspec before 0.19.0 refuses a `Raw` instance in `convert`, so the
@@ -1025,7 +1029,18 @@ def _handle_obj_repair(
             if error is not NODEFAULT:
                 # The walk is done with this error: the location is rendered now,
                 # and only a round that did not give up counts as a located one
-                collected_errors.append(_collected_detail(error, raw_obj is not NODEFAULT))
+                located = raw_obj is not NODEFAULT
+                if located:
+                    # This round wrote a value that passed validation. The same
+                    # error at the same location then says the location is not
+                    # where the error comes from: writing there again can not
+                    # help, and the row would only repeat the one above it.
+                    key = (error.type, error.loc)
+                    if key in repaired_locations:
+                        rejected_msg = const.MSG_REPAIR_STALLED
+                        break
+                    repaired_locations.add(key)
+                collected_errors.append(_collected_detail(error, located))
 
             # repair failed
             if raw_obj is NODEFAULT:

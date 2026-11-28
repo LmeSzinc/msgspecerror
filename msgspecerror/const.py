@@ -74,6 +74,18 @@ MSG_RAW_FROM_DECODED = 'Input rejected: a msgspec.Raw field can not be built fro
 # repair based on it can be trusted.
 MSG_LOCATION_CONFLICT = 'Input rejected: the error location conflicts with the model'
 
+# Verdict for a repair that keeps writing the same place. A repair writes a value
+# that passed validation, so the very same error at the very same location means
+# the location was not where the error came from: the path text pointed at a
+# healthy field. The write can never fix it, so the loop stops instead of
+# repeating it up to `MAXIMUM_REPAIR` times.
+MSG_REPAIR_STALLED = 'Input rejected: the same location failed again after it was repaired'
+
+# Verdict for a repair that used up `MAXIMUM_REPAIR` rounds. A removal is real
+# progress and can need one round per removed item, so the loop has to be able to
+# run long; this is the outer bound that keeps a long input from running forever.
+MSG_REPAIR_EXHAUSTED = 'Input rejected: too many repair cycles'
+
 # Shared utf8_error type for public repair API
 T_utf8_error = Literal['strict', 'replace', 'ignore']
 
@@ -518,7 +530,8 @@ class ErrorType(str, Enum):
     itself.
 
     Emitted by the repair loop when a single input requires more than 100
-    repair attempts. This cap prevents server resource exhaustion from
+    repair attempts, and when a repair writes one location only to see the
+    same error there again. Both caps prevent server resource exhaustion from
     maliciously crafted inputs that repeatedly trigger new errors after
     each repair cycle.
 
@@ -528,6 +541,11 @@ class ErrorType(str, Enum):
 
     Format: "Input rejected: too many repair cycles"
     Triggered by: input repaired >100 times, but still fails
+
+    Format: "Input rejected: the same location failed again after it was repaired"
+    Triggered by: a repair wrote a value that passed validation into one location,
+        and the next round reported the same error at that same location. The
+        write can not be what the error is about, so the loop stops there.
 
     Format: "Input rejected: validation failed on struct defaults"
     Triggered by: Usually because struct definition mistake:
