@@ -112,7 +112,7 @@ def _struct_tag_matches(struct, obj):
     return tag is NODEFAULT or tag == config.tag
 
 
-def _resolve_union_member(model_args, part, obj):
+def _resolve_union_member(model_args, part, obj, unknown_field=False):
     """
     Pick the union member that the error path segment refers to
 
@@ -121,10 +121,17 @@ def _resolve_union_member(model_args, part, obj):
     kind tells which member it was: `...` / `...key` come from a dict value or
     key, an int comes from a list item, a str must be a field of a struct.
 
+    A str that names no field of any member is what an unknown field is: the key
+    is unknown to the member msgspec picked, so its name can not pick that member
+    back. The tag the data carries is what msgspec picked it with, and that
+    candidate is collected while the same pass walks the members.
+
     Args:
         model_args (tuple): Args of the union typehint
         part (int | str): The current error path segment
         obj (Any): The raw data at the current path level
+        unknown_field (bool): Defaults to False. True when the path segment is
+            the key of an unknown field error, which no member declares
 
     Returns:
         tuple[Any, str] | NODEFAULT: The matching union member and its kind, as
@@ -154,39 +161,38 @@ def _resolve_union_member(model_args, part, obj):
                 return arg, arg_kind
         return NODEFAULT
 
-    # A field name, a tagged union may have several object members
-    models = []
+    # A field name, a tagged union may have several object members. An unknown
+    # field is declared by none of them, so its name can not pick the member back:
+    # the tag in the data can. That candidate is collected in the same pass, which
+    # is the only reason a member without the field is looked at at all.
+    fallback = NODEFAULT
+    unknown_fallback = unknown_field and _is_mapping(obj)
     for arg in model_args:
         if arg is UnsetType:
             continue
         arg_origin, _ = origin_args(arg)
         arg_kind = is_struct_like(arg_origin, unwrap=False)
-        if arg_kind == 'struct':
-            # Only the field name matters here, and the name check does not have
-            # to resolve the annotation the way a typehint read does
-            try:
-                get_field_name(arg, part, known_struct_type=arg_kind)
-            except AttributeError:
-                continue
-        elif arg_kind:
-            try:
-                get_field_typehint(arg, part, known_struct_type=arg_kind)
-            except AttributeError:
-                continue
-        else:
+        if not arg_kind:
             continue
-        models.append((arg, arg_kind))
-
-    if not models:
-        return NODEFAULT
-    if len(models) == 1:
-        # The only member having this field, but the tag still has to agree
-        return models[0] if _struct_tag_matches(models[0][0], obj) else NODEFAULT
-    for model, arg_kind in models:
-        # Several members have the field, the tag tells which one failed
-        if _struct_tag_matches(model, obj):
-            return model, arg_kind
-    return NODEFAULT
+        try:
+            if arg_kind == 'struct':
+                # Only the field name matters here, and the name check does not
+                # have to resolve the annotation the way a typehint read does
+                get_field_name(arg, part, known_struct_type=arg_kind)
+            else:
+                get_field_typehint(arg, part, known_struct_type=arg_kind)
+        except AttributeError:
+            # This member does not declare the segment. The tag is the only thing
+            # that can name it, and only an unknown field may fall back to it.
+            if unknown_fallback and fallback is NODEFAULT and _struct_tag_matches(arg, obj):
+                fallback = (arg, arg_kind)
+            continue
+        # A member that has the field still needs the tag to agree, and when
+        # several have it the tag is what tells which one failed. A member
+        # without a tag config, or data without the tag field, agrees with all.
+        if _struct_tag_matches(arg, obj):
+            return arg, arg_kind
+    return fallback
 
 
 def _walkable_error(error):
@@ -277,8 +283,10 @@ def _repair_once(
         model_origin, model_args = origin_args(model)
         if model_origin is Union:
             # The error path points into one member of the union, the kind comes
-            # back with it: naming it is what found the member
-            member = _resolve_union_member(model_args, part, obj)
+            # back with it: naming it is what found the member. An unknown field
+            # is named by no member, so the tag in the data picks it instead.
+            member = _resolve_union_member(
+                model_args, part, obj, unknown_field=error.type is ErrorType.UNKNOWN_FIELD)
             if member is NODEFAULT:
                 # The path segment doesn't match any member of the union
                 if not _pop_last_collection(last_collection_data, last_collection_key, undo):
@@ -541,6 +549,21 @@ def _repair_once(
                 # A field name implies an object model, but obj doesn't match.
                 return NODEFAULT, error
             if is_last:
+                # An unknown field is a key the model does not declare. Deleting
+                # it is the minimal repair and the only one that keeps the row:
+                # msgspec stops at the first unknown field, so the values behind
+                # it are still in the object, and the next round reports whatever
+                # else is wrong with this row.
+                if error.type is ErrorType.UNKNOWN_FIELD:
+                    if undo is not None:
+                        undo.touch(obj)
+                    try:
+                        del obj[part]
+                    except (KeyError, TypeError):
+                        # The loc names no key of this object: the error and the
+                        # data don't match
+                        return NODEFAULT, error
+                    return raw_obj, error
                 # fix obj
                 # try field default first. The value is validated here instead of
                 # calling `get_field_default(..., validate=True)`, the raw default is

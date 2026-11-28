@@ -29,7 +29,7 @@ from typing import Dict, List, Tuple
 
 import msgspec
 import pytest
-from msgspec import Struct, UNSET
+from msgspec import NODEFAULT, Struct, UNSET
 
 from msgspecerror import convert_with_default, convert_with_error_detail
 from msgspecerror.const import ErrorType
@@ -184,16 +184,17 @@ class TestRepairFamilyWritesADict:
     def test_a_restored_mapping_keeps_its_order(self, name):
         """A repair that gives up puts every entry back at its original place."""
 
-        class Required(Struct, forbid_unknown_fields=True):
+        class Required(Struct):
+            needed: int
             entries: Dict[str, int] = {}
 
-        data = build(name, {'entries': {'k': 'x'}, 'z': 1})
+        data = build(name, {'entries': {'k': 'x'}, 'needed': 'bad'})
         result, errors = convert_with_default(data, Required)
 
-        assert result == Required(entries={})
-        assert [e.loc for e in errors] == [('entries', 'k'), ('z',)]
-        assert dict(data) == {'entries': {'k': 'x'}, 'z': 1}
-        assert list(data) == ['entries', 'z']
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('entries', 'k'), ('needed',)]
+        assert dict(data) == {'entries': {'k': 'x'}, 'needed': 'bad'}
+        assert list(data) == ['entries', 'needed']
 
 
 class TestFabricatedKey:

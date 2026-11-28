@@ -914,6 +914,7 @@ class TestKindLookupCost:
             b'{"kind": "a", "payload": {"name": "n", "retries": "bad"}}', Choice, guess_default=True)
 
         assert [e.loc for e in errors] == [('payload', 'retries')]
-        # The struct, then the two members the union has to tell apart. The kind
-        # of the member that matched comes back with it, so it is not named again
-        assert len(calls) == 3
+        # The struct, then the member that declares the segment: it is returned as
+        # soon as the tag agrees, so the array member behind it is never named. The
+        # kind of the member that matched comes back with it, not named again
+        assert calls == [Choice, Settings]

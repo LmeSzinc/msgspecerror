@@ -45,20 +45,24 @@ class Cell(Struct):
     v: int = 0
 
 
-class StrictModel(Struct, forbid_unknown_fields=True):
-    """A stray key can not be repaired, the repair gives up after the fixes before it."""
+class RowNeedsAValue(Struct):
+    """`needed` has no default, so a repair of it fails and the row is given up."""
+    needed: int
     cells: Dict[str, Cell] = {}
 
 
-class StrictDict(Struct, forbid_unknown_fields=True):
+class DictNeedsAValue(Struct):
+    needed: int
     values: Dict[str, int] = {}
 
 
-class StrictList(Struct, forbid_unknown_fields=True):
+class ListNeedsAValue(Struct):
+    needed: int
     values: List[int] = []
 
 
-class StrictInventory(Struct, forbid_unknown_fields=True):
+class InventoryNeedsAValue(Struct):
+    needed: int
     items: Dict[str, Item] = {}
 
 
@@ -204,46 +208,49 @@ class TestFailedRepairPutsTheInputBack:
     """
 
     def test_a_half_repaired_object_is_put_back(self):
-        data = {'cells': {'c': {'v': 'bad'}}, 'z': 1}
-        result, errors = convert_with_default(data, StrictModel)
+        data = {'cells': {'c': {'v': 'bad'}}, 'needed': 'bad'}
+        result, errors = convert_with_default(data, RowNeedsAValue)
 
-        assert result == StrictModel(cells={})
-        assert [e.loc for e in errors] == [('cells', 'c', 'v'), ('z',)]
-        assert data == {'cells': {'c': {'v': 'bad'}}, 'z': 1}
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('cells', 'c', 'v'), ('needed',)]
+        assert data == {'cells': {'c': {'v': 'bad'}}, 'needed': 'bad'}
 
     def test_a_nested_repaired_field_is_put_back(self):
         inner = {'amount': 'ABC'}
-        data = {'items': {'apple': inner}, 'z': 0}
-        result, errors = convert_with_default(data, StrictInventory)
+        data = {'items': {'apple': inner}, 'needed': 'bad'}
+        result, errors = convert_with_default(data, InventoryNeedsAValue)
 
-        assert result == StrictInventory(items={})
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('items', 'apple', 'amount'), ('needed',)]
         assert data['items']['apple'] is inner
         assert inner == {'amount': 'ABC'}
 
     def test_a_deleted_dict_entry_keeps_its_position(self):
-        data = {'values': {'a': 1, 'bad': 'x', 'b': 2}, 'z': 0}
-        result, errors = convert_with_default(data, StrictDict)
+        data = {'values': {'a': 1, 'bad': 'x', 'b': 2}, 'needed': 'bad'}
+        result, errors = convert_with_default(data, DictNeedsAValue)
 
-        assert result == StrictDict(values={})
-        assert data == {'values': {'a': 1, 'bad': 'x', 'b': 2}, 'z': 0}
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('values', 'bad'), ('needed',)]
+        assert data == {'values': {'a': 1, 'bad': 'x', 'b': 2}, 'needed': 'bad'}
         assert list(data['values']) == ['a', 'bad', 'b']
 
     def test_a_deleted_list_item_is_put_back_at_its_index(self):
-        data = {'values': [1, 'bad', 3], 'z': 0}
-        result, errors = convert_with_default(data, StrictList)
+        data = {'values': [1, 'bad', 3], 'needed': 'bad'}
+        result, errors = convert_with_default(data, ListNeedsAValue)
 
-        assert result == StrictList(values=[])
-        assert data == {'values': [1, 'bad', 3], 'z': 0}
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('values', 1), ('needed',)]
+        assert data == {'values': [1, 'bad', 3], 'needed': 'bad'}
 
     def test_the_same_object_can_be_retried(self):
         """The restored object fails the same way, so a retry is a real retry."""
-        data = {'cells': {'c': {'v': 'bad'}}, 'z': 1}
-        convert_with_default(data, StrictModel)
-        result, errors = convert_with_default(data, StrictModel)
+        data = {'cells': {'c': {'v': 'bad'}}, 'needed': 'bad'}
+        convert_with_default(data, RowNeedsAValue)
+        result, errors = convert_with_default(data, RowNeedsAValue)
 
-        assert result == StrictModel(cells={})
-        assert [e.loc for e in errors] == [('cells', 'c', 'v'), ('z',)]
-        assert data == {'cells': {'c': {'v': 'bad'}}, 'z': 1}
+        assert result is NODEFAULT
+        assert [e.loc for e in errors] == [('cells', 'c', 'v'), ('needed',)]
+        assert data == {'cells': {'c': {'v': 'bad'}}, 'needed': 'bad'}
 
 
 class TestUndoJournal:
