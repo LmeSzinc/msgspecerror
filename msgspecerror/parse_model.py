@@ -8,20 +8,23 @@ attributes. Each kind keeps its own module, and this one picks the right one
 from `is_struct_like()`.
 """
 from .parse_model_attrs import (
-    get_attrs_field_default, get_attrs_field_typehint, get_attrs_model_changes, has_attrs_field
+    get_attrs_field_default, get_attrs_field_names, get_attrs_field_typehint, get_attrs_model_changes, has_attrs_field
 )
 from .parse_model_dataclass import (
-    get_dataclass_field_default, get_dataclass_field_typehint, get_dataclass_model_changes, has_dataclass_field
+    get_dataclass_field_default, get_dataclass_field_names, get_dataclass_field_typehint, get_dataclass_model_changes,
+    has_dataclass_field
 )
 from .parse_model_namedtuple import (
-    get_namedtuple_field_default, get_namedtuple_field_typehint, get_namedtuple_model_changes, has_namedtuple_field
+    get_namedtuple_field_default, get_namedtuple_field_names, get_namedtuple_field_typehint,
+    get_namedtuple_model_changes, has_namedtuple_field
 )
 from .parse_model_struct import (
-    get_struct_field_default, get_struct_field_name, get_struct_field_typehint, get_struct_model_changes, has_struct_field,
-    is_struct_arraylike
+    get_struct_field_default, get_struct_field_name, get_struct_field_names, get_struct_field_typehint,
+    get_struct_model_changes, has_struct_field, is_struct_arraylike
 )
 from .parse_model_typeddict import (
-    get_typeddict_field_default, get_typeddict_field_typehint, get_typeddict_model_changes, has_typeddict_field
+    get_typeddict_field_default, get_typeddict_field_names, get_typeddict_field_typehint, get_typeddict_model_changes,
+    has_typeddict_field
 )
 from .parse_type import is_struct_like
 
@@ -113,6 +116,46 @@ def get_field_typehint(model, name, known_struct_type=None, unwrap=True):
         return get_namedtuple_field_typehint(model, name, unwrap=unwrap)
     if known_struct_type == 'attrs':
         return get_attrs_field_typehint(model, name, unwrap=unwrap)
+
+    raise AttributeError(f'Type {model} is not a struct-like model')
+
+
+def get_field_names(model, known_struct_type=None, unwrap=True):
+    """
+    Return the names msgspec writes into an error path for this model
+
+    A struct field is written by its encode name, a tagged struct writes its tag
+    field as well, and every other model kind writes its keys as they are. A
+    model decoded from an array (an `array_like=True` struct, a NamedTuple) is
+    addressed by position, so it has no name to write and the answer is empty.
+
+    Args:
+        model: A `msgspec.Struct`, dataclass, TypedDict, NamedTuple or attrs
+            class, or a parametrized generic alias of one
+        known_struct_type (str): Defaults to None. The model kind as returned by
+            `is_struct_like()`, when the caller already knows it
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        tuple[str]: The names a path can hold for this model, in declaration order
+
+    Raises:
+        AttributeError: if `model` is not a struct-like model
+    """
+    if known_struct_type is None:
+        known_struct_type = is_struct_like(model, unwrap=unwrap)
+
+    if known_struct_type == 'struct':
+        return get_struct_field_names(model, unwrap=unwrap)
+    if known_struct_type == 'dataclass':
+        return get_dataclass_field_names(model, unwrap=unwrap)
+    if known_struct_type == 'typeddict':
+        return get_typeddict_field_names(model, unwrap=unwrap)
+    if known_struct_type == 'namedtuple':
+        return get_namedtuple_field_names(model, unwrap=unwrap)
+    if known_struct_type == 'attrs':
+        return get_attrs_field_names(model, unwrap=unwrap)
 
     raise AttributeError(f'Type {model} is not a struct-like model')
 

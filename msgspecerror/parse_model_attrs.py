@@ -9,6 +9,32 @@ from msgspec import NODEFAULT
 from .parse_type import default_is_accepted, field_typehint, get_default, unwrap_model
 
 
+def get_attrs_field_names(model, unwrap=True):
+    """
+    Return the keys an attrs class is read by
+
+    msgspec ignores the attrs alias, so the attribute name is the key and the
+    only name that can appear in a path.
+
+    Args:
+        model: An attrs class, or a parametrized generic alias of one
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        tuple[str]: The attribute names, in declaration order
+
+    Raises:
+        AttributeError: if `model` is not a valid attrs class
+    """
+    attrs_class = unwrap_model(model) if unwrap else model
+    attributes = getattr(attrs_class, '__attrs_attrs__', None)
+    if attributes is None:
+        raise AttributeError(f'Type {model} is not a valid attrs class')
+
+    return tuple(attribute.name for attribute in attributes)
+
+
 def has_attrs_field(model, name, unwrap=True):
     """
     Check whether an attrs class reads a payload key as one of its fields

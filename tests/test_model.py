@@ -6,7 +6,7 @@ import pytest
 from msgspec import UNSET, Struct, UnsetType
 from typing_extensions import NotRequired, TypedDict
 
-from msgspecerror.parse_model import get_model_changes, has_field
+from msgspecerror.parse_model import get_field_names, get_model_changes, has_field
 
 # --- Test Data Setup ---
 
@@ -111,6 +111,100 @@ class TestHasField:
 
         assert has_field(NT, 'x') is True
         assert has_field(NT, 'y') is False
+
+
+class TestGetFieldNames:
+    """The names each model kind can write into an error path."""
+
+    def test_a_struct_writes_its_encode_names(self):
+        class Renamed(Struct, rename='camel'):
+            some_field: int
+            other_field: str
+
+        # A path holds the encode name, not the attribute name
+        assert get_field_names(Renamed) == ('someField', 'otherField')
+
+    def test_a_tagged_struct_writes_its_tag_field(self):
+        class Tagged(Struct, tag='a', tag_field='kind'):
+            x: int
+
+        # The tag is read as a key like any field, and the path names it
+        assert get_field_names(Tagged) == ('x', 'kind')
+
+    def test_an_array_like_struct_writes_no_name(self):
+        class Row(Struct, array_like=True):
+            x: int = 0
+
+        # Decoded from an array, the path addresses a position
+        assert get_field_names(Row) == ()
+
+    def test_a_parametrized_alias_writes_the_origin_names(self):
+        T = TypeVar('T')
+
+        class Box(Struct, Generic[T]):
+            item: int = 0
+
+        assert get_field_names(Box[int]) == ('item',)
+
+    def test_a_dataclass_writes_its_real_fields(self):
+        @dataclasses.dataclass
+        class D:
+            x: int
+            kind: ClassVar[str] = 'd'
+
+        # ClassVar is not a field msgspec decodes
+        assert get_field_names(D) == ('x',)
+
+    def test_a_dataclass_leaves_out_an_initvar(self):
+        @dataclasses.dataclass
+        class D:
+            x: int
+            seed: dataclasses.InitVar[int] = 0
+
+        # InitVar is a pseudo field as well, and the key it names is never read
+        assert get_field_names(D) == ('x',)
+
+    def test_a_typeddict_writes_its_annotation_keys(self):
+        class TD(TypedDict):
+            x: int
+            extra: NotRequired[int]
+
+        assert get_field_names(TD) == ('x', 'extra')
+
+    def test_a_namedtuple_writes_no_name(self):
+        class NT(NamedTuple):
+            x: int = 0
+
+        # Decoded from an array, the path addresses a position
+        assert get_field_names(NT) == ()
+
+    def test_an_attrs_class_writes_its_attribute_names(self):
+        @attrs.define
+        class A:
+            x: int = 0
+
+        assert get_field_names(A) == ('x',)
+
+    def test_an_attrs_alias_is_not_a_key(self):
+        @attrs.define
+        class A:
+            x: int = attrs.field(default=0, alias='alias_x')
+
+        # msgspec ignores the attrs alias, so it never reaches a path
+        assert get_field_names(A) == ('x',)
+
+    def test_a_type_that_is_not_a_model_raises(self):
+        with pytest.raises(AttributeError):
+            get_field_names(NotAStruct)
+
+    def test_a_known_kind_skips_the_lookup(self, monkeypatch):
+        import msgspecerror.parse_model as model_module
+
+        def fail(*args, **kwargs):
+            raise AssertionError('the kind was looked up again')
+
+        monkeypatch.setattr(model_module, 'is_struct_like', fail)
+        assert get_field_names(SimpleStruct, known_struct_type='struct') == ('x', 'y', 'z')
 
 
 class TestGetModelChanges:

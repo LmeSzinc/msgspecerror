@@ -48,6 +48,37 @@ def _field(model, name, unwrap=True):
     return field
 
 
+def get_dataclass_field_names(model, unwrap=True):
+    """
+    Return the keys a dataclass is read by
+
+    A dataclass has no rename mechanism, so the attribute name is the key.
+    `ClassVar` and `InitVar` are pseudo fields msgspec decodes neither, and they
+    are left out here for the same reason.
+
+    Args:
+        model: A dataclass, or a parametrized generic alias of one
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        tuple[str]: The field names msgspec writes into a path
+
+    Raises:
+        AttributeError: if `model` is not a valid dataclass
+    """
+    dataclass = unwrap_model(model) if unwrap else model
+    fields = getattr(dataclass, '__dataclass_fields__', None)
+    if fields is None:
+        raise AttributeError(f'Type {model} is not a valid dataclass')
+
+    return tuple(
+        name
+        for name, field in fields.items()
+        if getattr(getattr(field, '_field_type', None), 'name', '_FIELD') == '_FIELD'
+    )
+
+
 def has_dataclass_field(model, name, unwrap=True):
     """
     Check whether a dataclass reads a payload key as one of its fields

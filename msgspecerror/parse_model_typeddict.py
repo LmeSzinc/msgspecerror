@@ -37,6 +37,27 @@ def _annotations(model, unwrap=True):
         raise AttributeError(f'Type {model} is not a valid TypedDict')
 
 
+def get_typeddict_field_names(model, unwrap=True):
+    """
+    Return the keys a TypedDict is read by
+
+    A TypedDict is a plain dict at runtime and has no rename mechanism, so an
+    annotation key is also the key msgspec reads and writes into a path.
+
+    Args:
+        model: A TypedDict
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        tuple[str]: The annotation keys, in declaration order
+
+    Raises:
+        AttributeError: if `model` is not a TypedDict
+    """
+    return tuple(_annotations(model, unwrap=unwrap))
+
+
 def has_typeddict_field(model, name, unwrap=True):
     """
     Check whether a TypedDict reads a payload key as one of its keys

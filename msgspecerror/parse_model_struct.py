@@ -126,6 +126,46 @@ def get_struct_field_name(model, name, unwrap=True):
     raise AttributeError(f'Type {model} has no field with name="{name}"')
 
 
+def get_struct_field_names(model, unwrap=True):
+    """
+    Return the keys a struct is read by, in the order msgspec writes them
+
+    A struct decoded from an object is read by its encode names, and a tagged
+    struct reads one key more than its fields: its tag field. Both are written
+    into an error path verbatim, so a caller that wants to read the path with the
+    model needs them. A struct decoded from an array is addressed by position,
+    its names never appear in a path.
+
+    Args:
+        model: A msgspec.Struct class, or a parametrized generic alias of one
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        tuple[str]: The names msgspec writes into a path, empty for an
+            `array_like=True` struct
+
+    Raises:
+        AttributeError: if `model` is not a valid msgspec.Struct
+    """
+    struct_model = unwrap_model(model) if unwrap else model
+    try:
+        names = struct_model.__struct_encode_fields__
+    except AttributeError:
+        raise AttributeError(f'Type {model} is not a valid msgspec.Struct')
+
+    config = getattr(struct_model, '__struct_config__', None)
+    if config is None:
+        return names
+    if config.array_like:
+        # Decoded from an array, the path addresses a position and never a name
+        return ()
+    if config.tag is not None:
+        # The tag is read as a key like any field, and the path names it
+        return names + (config.tag_field,)
+    return names
+
+
 def has_struct_field(model, name, unwrap=True):
     """
     Check whether a struct reads a payload key as one of its fields
