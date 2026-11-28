@@ -1,5 +1,5 @@
 import dataclasses
-from typing import ClassVar, NamedTuple, Optional, Union
+from typing import ClassVar, Generic, NamedTuple, Optional, TypeVar, Union
 
 import attrs
 import pytest
@@ -69,6 +69,16 @@ class TestHasField:
         assert has_field(Tagged, 'kind') is True
         assert has_field(Tagged, 'x') is True
         assert has_field(Tagged, 'nope') is False
+
+    def test_a_parametrized_alias_reads_the_origin_fields(self):
+        T = TypeVar('T')
+
+        class Box(Struct, Generic[T]):
+            item: int = 0
+
+        assert has_field(Box[int], 'item') is True
+        # A field name depends on the class, the type arguments rename nothing
+        assert has_field(Box[int], 'other') is False
 
     def test_a_dataclass_reads_its_real_fields(self):
         @dataclasses.dataclass

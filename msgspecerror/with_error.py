@@ -357,11 +357,13 @@ def _resolve_loc(loc, data, model, options, error_type=None):
                 # dict that holds that key.
                 return NODEFAULT
             if is_last and error_type is _UNKNOWN_FIELD \
-                    and has_field(model, part, known_struct_type=model_kind):
-                # msgspec reports an unknown field by the key it could not read.
-                # A key the model declares can never be that key, so the message
-                # and the model disagree: the path was built from the key text
-                # (a payload key may hold ` - at `$...`) rather than reported by
+                    and has_field(origin, part, known_struct_type=model_kind, unwrap=False):
+                # A field name is declared by the origin class, the type
+                # arguments of an alias change no name. msgspec reports an
+                # unknown field by the key it could not read, and a key the
+                # model declares can never be that key, so the message and the
+                # model disagree: the path was built from the key text (a
+                # payload key may hold ` - at `$...`) rather than reported by
                 # msgspec. Nothing here is a location to point a caller at.
                 return _LOCATION_CONFLICT
             # An object model is read from a mapping, or from the attributes of

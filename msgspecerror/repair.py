@@ -613,7 +613,9 @@ def _repair_once(
                 # it are still in the object, and the next round reports whatever
                 # else is wrong with this row.
                 if error.type is _UNKNOWN_FIELD:
-                    if has_field(model, part, known_struct_type=model_kind):
+                    # A field name is declared by the origin class, the type
+                    # arguments of an alias change no name
+                    if has_field(model_origin, part, known_struct_type=model_kind, unwrap=False):
                         # msgspec reports an unknown field by the key it could not
                         # read, and a key the model declares is never that key.
                         # The path was built from the message text instead (a
