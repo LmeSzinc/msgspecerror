@@ -24,8 +24,8 @@ from msgspecerror import (
     load_json_with_error_detail, load_msgpack_with_default, load_msgpack_with_error, load_msgpack_with_error_detail
 )
 from msgspecerror.const import MSGSPEC_0_19_PLUS, ErrorType
-from msgspecerror.parse_error import parse_msgspec_error
 from msgspecerror.locate import _restore_rewrites
+from msgspecerror.parse_error import parse_msgspec_error
 
 # msgspec before 0.19.0 refuses a `Raw` instance in `convert`, so a pinned entry
 # can not be judged and the failing key is never found. The table documents that

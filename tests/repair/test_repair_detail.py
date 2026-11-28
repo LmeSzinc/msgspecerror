@@ -15,8 +15,7 @@ import pytest
 from msgspec import UNSET, Struct
 
 from msgspecerror import (
-    ErrorInfo, ErrorInfoDetail, convert_with_default, load_json_with_default,
-    load_msgpack_with_default,
+    ErrorInfo, ErrorInfoDetail, convert_with_default, load_json_with_default, load_msgpack_with_default
 )
 from msgspecerror.const import ErrorType
 

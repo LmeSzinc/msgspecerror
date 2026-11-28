@@ -29,13 +29,13 @@ from typing import Dict, List, Tuple
 
 import msgspec
 import pytest
-from msgspec import NODEFAULT, Struct, UNSET
+from msgspec import NODEFAULT, UNSET, Struct
 
 from msgspecerror import convert_with_default, convert_with_error_detail
 from msgspecerror.const import ErrorType
 from msgspecerror.locate import (
-    _SEQUENCE_TYPES, _WRITABLE_SEQUENCE_TYPES, _is_mapping, _is_sequence, _is_writable_mapping,
-    _is_writable_sequence, _pin_raw
+    _SEQUENCE_TYPES, _WRITABLE_SEQUENCE_TYPES, _is_mapping, _is_sequence, _is_writable_mapping, _is_writable_sequence,
+    _pin_raw
 )
 
 # `(id, constructor)` pairs. A constructor wraps the payload into the mapping

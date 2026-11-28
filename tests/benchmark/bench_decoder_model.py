@@ -30,6 +30,15 @@ from msgspecerror import (
 )
 from msgspecerror.parse_decoder import get_decoder_model
 
+# The rows below are statements, read back by `timeit.Timer(..., globals=globals())`
+# and `eval(..., globals())`. A name used only that way looks unused to a linter,
+# so the module refers to the evaluated ones here once, and a rewrite that drops
+# an import breaks the benchmark instead of the check.
+EVALUATED_NAMES = (
+    decode_json, get_decoder_model, load_json_with_default, load_json_with_error, load_json_with_error_detail,
+    load_msgpack_with_default, load_msgpack_with_error, load_msgpack_with_error_detail
+)
+
 
 class User(msgspec.Struct):
     """Single-level struct, the benchmark target."""

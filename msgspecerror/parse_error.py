@@ -4,8 +4,7 @@ from msgspec import NODEFAULT, UNSET, Struct, field, to_builtins
 
 from .const import MSGSPEC_0_22_PLUS, ErrorType
 from .parse_ctx import ErrorCtx, KEY_got, get_length_ctx, get_number_ctx, get_pattern_ctx
-from .parse_path import (
-    KEY_at, KEY_at_check, KEY_at_key_in, _DICT_KEY, _get_error_path_marked, _render_loc)
+from .parse_path import _DICT_KEY, KEY_at, KEY_at_check, KEY_at_key_in, _get_error_path_marked, _render_loc
 
 # Placeholders msgspec leaves in an error path for a dict entry
 PLACEHOLDER_VALUE = '...'

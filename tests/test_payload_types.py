@@ -21,8 +21,7 @@ from msgspec import NODEFAULT, Struct
 
 from msgspecerror import (
     convert_with_default, convert_with_error_detail, load_json_with_default, load_json_with_error,
-    load_json_with_error_detail, load_msgpack_with_default, load_msgpack_with_error,
-    load_msgpack_with_error_detail
+    load_json_with_error_detail, load_msgpack_with_default, load_msgpack_with_error, load_msgpack_with_error_detail
 )
 
 JSON_TYPES = [bytes, bytearray, memoryview, str]

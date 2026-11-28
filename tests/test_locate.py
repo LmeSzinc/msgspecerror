@@ -25,9 +25,7 @@ import pytest
 from msgspec import NODEFAULT, Struct
 
 import msgspecerror.locate as locate_mod
-from msgspecerror.locate import (
-    _find_failing_dict_key, _find_failing_dict_key_each, _find_failing_dict_value
-)
+from msgspecerror.locate import _find_failing_dict_key, _find_failing_dict_key_each, _find_failing_dict_value
 
 
 class Cell(Struct):

@@ -21,11 +21,10 @@ import decimal
 import uuid
 from typing import Dict, List
 
-from typing_extensions import Annotated
-
 import msgspec
 import pytest
 from msgspec import UNSET, Struct
+from typing_extensions import Annotated
 
 from msgspecerror import convert_with_error_detail, load_json_with_error_detail, parse_msgspec_error
 from msgspecerror.const import ErrorType

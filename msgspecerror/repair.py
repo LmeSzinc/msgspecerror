@@ -12,9 +12,7 @@ from .locate import (
     _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
 from .parse_decoder import _type_error, get_decoder_model
-from .parse_error import (
-    ErrorInfo, ErrorInfoDetail, _UNKNOWN_FIELD, _parse_msgspec_error_marked,
-    parse_msgspec_error)
+from .parse_error import _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, parse_msgspec_error
 from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
@@ -873,7 +871,7 @@ def _handle_obj_repair(
                 # The walk is done with this error, it is handed back to the
                 # caller from here on: the location is rendered now, and only a
                 # round that did not give up counts as a located one
-                collected_errors.append( _collected_detail(error, raw_obj is not NODEFAULT))
+                collected_errors.append(_collected_detail(error, raw_obj is not NODEFAULT))
 
             # repair failed
             if raw_obj is NODEFAULT:

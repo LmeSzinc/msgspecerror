@@ -11,12 +11,8 @@ import msgspec
 import pytest
 
 from msgspecerror import load_json_with_error_detail
-from msgspecerror.const import ErrorType
-from msgspecerror.parse_error import (
-    ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
-    parse_msgspec_error)
-from msgspecerror.parse_path import (
-    _DICT_KEY, _DICT_VALUE, _render_loc, _get_error_path_marked, get_error_path)
+from msgspecerror.parse_error import ErrorInfoDetail, _parse_msgspec_error_marked, _render_error, parse_msgspec_error
+from msgspecerror.parse_path import _DICT_KEY, _DICT_VALUE, _get_error_path_marked, _render_loc, get_error_path
 
 # ======================================================================
 # Core: Basic path forms across all error types

@@ -20,17 +20,18 @@ from msgspec.json import Decoder as JsonDecoder, decode as decode_json
 from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 
 from .const import DECODE_ERRORS, MSG_RAW_FROM_MEMORY, T_NODEFAULT, ErrorType, T_json_data, T_msgpack_data
+from .locate import (
+    _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence, _validate_entry
+)
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
-    ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
-    _MISSING_FIELD, _UNKNOWN_FIELD, parse_msgspec_error)
+    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
+    parse_msgspec_error
+)
 from .parse_model import get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
-from .locate import (
-    _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence, _validate_entry
-)
 from .repair import _resolve_union_member
 
 T = TypeVar('T')

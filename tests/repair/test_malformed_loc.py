@@ -25,11 +25,11 @@ import msgspecerror.const
 import msgspecerror.locate as locate_mod
 import msgspecerror.repair as repair_mod
 import msgspecerror.with_error as we
-from msgspecerror import convert_with_default, convert_with_error_detail, resolve_error
+from msgspecerror import convert_with_error_detail, resolve_error
 from msgspecerror.const import MSGSPEC_0_19_PLUS, ErrorType
+from msgspecerror.locate import _pin_raw, _validate_by_decode, _validate_entry
 from msgspecerror.parse_error import ErrorInfo
 from msgspecerror.parse_path import _DICT_KEY, _DICT_VALUE, _get_error_path_marked
-from msgspecerror.locate import _pin_raw, _validate_by_decode, _validate_entry
 from msgspecerror.repair import _handle_obj_repair, _repair_once, load_json_with_default, load_msgpack_with_default
 
 
