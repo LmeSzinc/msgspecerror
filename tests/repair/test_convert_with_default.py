@@ -253,14 +253,14 @@ class TestFailedRepairPutsTheInputBack:
         assert data == {'cells': {'c': {'v': 'bad'}}, 'needed': 'bad'}
 
 
-class TestUndoJournal:
+class TestRepairJournal:
     """The journal behind `TestFailedRepairPutsTheInputBack`."""
 
     def test_a_container_is_copied_once(self):
-        from msgspecerror.repair import _Undo
+        from msgspecerror.repair import _RepairJournal
 
         data = {'a': 1}
-        undo = _Undo()
+        undo = _RepairJournal()
         undo.touch(data)
         data['a'] = 2
         undo.touch(data)
@@ -271,10 +271,10 @@ class TestUndoJournal:
         assert data == {'a': 1}
 
     def test_a_list_is_restored_in_place(self):
-        from msgspecerror.repair import _Undo
+        from msgspecerror.repair import _RepairJournal
 
         data = [1, 2, 3]
-        undo = _Undo()
+        undo = _RepairJournal()
         undo.touch(data)
         del data[1]
 
@@ -283,10 +283,10 @@ class TestUndoJournal:
         assert data == [1, 2, 3]
 
     def test_restore_does_not_keep_the_snapshot(self):
-        from msgspecerror.repair import _Undo
+        from msgspecerror.repair import _RepairJournal
 
         data = {'a': 1}
-        undo = _Undo()
+        undo = _RepairJournal()
         undo.touch(data)
         data['a'] = 2
         undo.restore()
@@ -294,6 +294,116 @@ class TestUndoJournal:
         undo.restore()
 
         assert data == {'a': 3}
+
+    def test_a_restorable_journal_saves_what_it_touches(self):
+        from msgspecerror.repair import _RepairJournal
+
+        undo = _RepairJournal()
+        undo.touch({'a': 1})
+
+        assert len(undo._saved) == 1
+
+    def test_a_journal_that_can_not_restore_saves_nothing(self):
+        from msgspecerror.repair import _RepairJournal
+
+        undo = _RepairJournal(restorable=False)
+        undo.touch({'a': 1})
+
+        assert undo._saved == {}
+
+    def test_touch_records_the_first_length(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = [1, 2, 3, 4]
+        undo = _RepairJournal()
+        undo.touch(data)
+        del data[0]
+        undo.touch(data)
+
+        assert undo.origin_of(data, 0) == 1
+
+    def test_touch_records_a_sequence_it_can_not_restore(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = ['a', 'b', 'c']
+        undo = _RepairJournal(restorable=False)
+        undo.touch(data)
+        del data[0]
+
+        assert undo.origin_of(data, 0) == 1
+
+    def test_a_mapping_has_no_positions_to_translate(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = {'a': 1, 'b': 2}
+        undo = _RepairJournal()
+        undo.touch(data)
+        del data['a']
+
+        assert undo.origin_of(data, 0) == 0
+
+    def test_trim_keeps_the_positions_below_the_cut(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = [1, 2, 3, 4, 5]
+        undo = _RepairJournal()
+        undo.trim(data, 3)
+        del data[3:]
+
+        assert undo.origin_of(data, 2) == 2
+
+    def test_trim_after_a_removal_keeps_that_shift(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = [1, 2, 3, 4, 5]
+        undo = _RepairJournal()
+        undo.touch(data)
+        del data[0]
+        undo.trim(data, 3)
+        del data[3:]
+
+        assert undo.origin_of(data, 0) == 1
+
+    def test_a_restored_sequence_reports_itself(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = [1, 2, 3]
+        undo = _RepairJournal()
+        undo.touch(data)
+        del data[0]
+        undo.restore()
+
+        assert undo.origin_of(data, 0) == 0
+
+    def test_origin_loc_maps_the_positions_of_a_location(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = {'xs': [[1, 2, 3]]}
+        undo = _RepairJournal()
+        undo.touch(data['xs'][0])
+        del data['xs'][0][0]
+
+        assert undo.origin_loc(data, ('xs', 0, 0)) == ('xs', 0, 1)
+
+    def test_origin_loc_returns_the_same_location_when_nothing_moved(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = {'xs': [1, 2]}
+        loc = ('xs', 0)
+        undo = _RepairJournal()
+        undo.touch(data)
+
+        assert undo.origin_loc(data, loc) is loc
+
+    def test_origin_loc_stops_at_a_location_the_data_cannot_follow(self):
+        from msgspecerror.repair import _RepairJournal
+
+        data = [1, 2, 3]
+        undo = _RepairJournal()
+        undo.touch(data)
+        del data[0]
+
+        assert undo.origin_loc(data, (0, 0)) == (1, 0)
 
 
 class TestMatchesLoadJsonWithDefault:

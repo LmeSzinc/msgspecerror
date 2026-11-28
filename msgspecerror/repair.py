@@ -8,8 +8,8 @@ from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack,
 from . import const
 from .const import ErrorType, T_json_data, T_msgpack_data, T_utf8_error
 from .locate import (
-    _DECODE_KWARGS, _attribute_snapshot, _find_failing_dict_key, _find_failing_dict_value, _get_index_model,
-    _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
+    _DECODE_KWARGS, _WRITABLE_SEQUENCE_TYPES, _attribute_snapshot, _find_failing_dict_key, _find_failing_dict_value,
+    _get_index_model, _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, parse_msgspec_error
@@ -27,9 +27,9 @@ from .repair_unicode import _collect_unicode_replace
 _LOCATION_CONFLICT = object()
 
 
-class _Undo:
+class _RepairJournal:
     """
-    Puts back the containers a repair wrote into, when the repair gives up.
+    What a repair changed, and where the items it kept used to be.
 
     `convert_with_default()` repairs the object the caller passed in, so a
     repair that ends up with a default result must not leave a half repaired
@@ -38,18 +38,127 @@ class _Undo:
     before its first write. A repair only replaces or removes an entry, it
     never writes through an entry, so a shallow copy restores the tree.
 
-    `None` stands for "no journal": the object is freshly decoded and nobody
-    else holds it, so a give-up can simply drop it.
+    Removing an item also moves every item behind it, and a later round reports
+    the position its error holds in the data as it is now, not the position the
+    caller's data has. The second record is the length each sequence had before
+    it first lost an item, which turns a current position back into the one the
+    caller passed in.
+
+    A repair of an object the library decoded itself needs the second record and
+    not the first: nobody else holds that object, so a give-up drops it instead
+    of putting it back. `restorable=False` is what such a caller passes, and it
+    skips every copy.
     """
 
-    __slots__ = ('_saved',)
+    __slots__ = ('_saved', '_heads', '_restorable')
 
-    def __init__(self):
-        # Identity to (container, items), so a container is copied once. The
-        # entry holds the container, so its id can not be reused while saved.
+    def __init__(self, restorable=True):
+        # Undo records: identity to (container, items), so a container is
+        # copied once. The entry holds the container, so its id can not be
+        # reused while saved.
         self._saved = {}
+        # Sequence records: identity to (sequence, its length before it first
+        # lost an item). A mapping never moves an entry, only a sequence does.
+        self._heads = {}
+        self._restorable = restorable
 
     def touch(self, container):
+        """
+        Record a container that is about to lose an item inside it.
+
+        Args:
+            container (dict | list): The container that is about to be written
+        """
+        # Only a sequence moves its items, and every container the walk removes
+        # an item from was checked with `_is_writable_sequence()` first, a list
+        # subclass included
+        if isinstance(container, _WRITABLE_SEQUENCE_TYPES):
+            key = id(container)
+            if key not in self._heads:
+                self._heads[key] = (container, len(container))
+        # A caller that can not restore pays for no copy, not even the call
+        if self._restorable:
+            self._save(container)
+
+    def trim(self, container, kept):
+        """
+        Record a sequence that loses the items past a count, and nothing else.
+
+        Cutting the tail moves no item, so the positions below `kept` keep the
+        shift they already had and the ones past it are gone.
+
+        Args:
+            container (list): The sequence that is about to be cut
+            kept (int): The count of items that stay
+        """
+        key = id(container)
+        head = self._heads.get(key)
+        if head is not None and head[0] is container:
+            # An earlier removal already moved the head, and cutting the tail
+            # must not pretend the positions below `kept` never moved
+            kept += head[1] - len(container)
+        self._heads[key] = (container, kept)
+        if self._restorable:
+            self._save(container)
+
+    def origin_of(self, container, position):
+        """
+        Translate a position into the one the caller's data held.
+
+        Args:
+            container (list): The sequence the position names
+            position (int): A position in the data as the repairs left it
+
+        Returns:
+            int: The position of the same item in the data the caller passed in
+        """
+        entry = self._heads.get(id(container))
+        if entry is None or entry[0] is not container:
+            return position
+        shift = entry[1] - len(container)
+        # A restored container is longer than the length it was recorded with,
+        # and a position below zero names nothing
+        return position + shift if shift > 0 else position
+
+    def origin_loc(self, data, loc):
+        """
+        Rewrite a location so its positions name the caller's data.
+
+        Args:
+            data (Any): The data the location points into, as the repairs have
+                left it
+            loc (tuple): Location against that data, as the parse layer wrote it
+
+        Returns:
+            tuple: `loc` with every position a removal moved translated to where
+                that item was in the input. `loc` itself when nothing moved, so
+                a caller tells the two apart by identity. A location that does
+                not resolve is left alone: the repair reports that on its own.
+        """
+        if not self._heads:
+            # Nothing was removed yet, so no position moved
+            return loc
+        moved = None
+        node = data
+        for depth, part in enumerate(loc):
+            # The cheap test first: most segments are a field name or a mapping
+            # key, and the node never needs to be looked at for those
+            if type(part) is int and isinstance(node, _WRITABLE_SEQUENCE_TYPES):
+                origin = self.origin_of(node, part)
+                if origin != part:
+                    if moved is None:
+                        moved = list(loc)
+                    moved[depth] = origin
+            try:
+                node = node[part]
+            except (KeyError, IndexError, TypeError):
+                # A segment that names no entry of the data it points into, which
+                # is the placeholder of a dict error or a location the walk can
+                # not follow. Either way there is nothing below it to translate.
+                break
+        return loc if moved is None else tuple(moved)
+
+    def _save(self, container):
         """
         Copy a container unless it has been copied already.
 
@@ -82,7 +191,8 @@ def _pop_last_collection(last_collection_data, last_collection_key, undo=None):
     Args:
         last_collection_data (dict | list | None): The innermost list/dict data, None if we never stepped into one
         last_collection_key (int | str): The failing key in `last_collection_data`
-        undo (_Undo | None): The journal of the caller's object, see `_Undo`
+        undo (_RepairJournal | None): The journal of the caller's object, see
+            `_RepairJournal`
 
     Returns:
         bool: True if the entry is popped
@@ -122,7 +232,8 @@ def _trim_extra_items(value, model, error, undo=None):
         value (Any): The data the error location points at
         model (Any): The model that data was read into
         error (ErrorInfo): The error that stopped the decode
-        undo (_Undo | None): The journal of the caller's object, see `_Undo`
+        undo (_RepairJournal | None): The journal of the caller's object, see
+            `_RepairJournal`
 
     Returns:
         bool: True if items were deleted
@@ -147,7 +258,7 @@ def _trim_extra_items(value, model, error, undo=None):
     if declared != max_length or len(value) <= count:
         return False
     if undo is not None:
-        undo.touch(value)
+        undo.trim(value, count)
     del value[count:]
     return True
 
@@ -272,7 +383,7 @@ def _repair_once(
         kwargs (dict): Options of the equivalent `msgspec.convert` call, the
             same ones the failed call used, so an entry is judged with the same
             rules that rejected the input
-        undo (_Undo | None): The journal of the caller's object, None when the
+        undo (_RepairJournal | None): The journal of the caller's object, None when the
             object is freshly decoded and nobody else holds it
     Returns:
         tuple[Any, ErrorInfo | _NoDefault | object]: (obj, error) the repaired object
@@ -285,6 +396,13 @@ def _repair_once(
     # already: a dict placeholder is the marker, a field named `...` is a plain
     # segment, and the walk below decides on the marker alone
     loc = error.loc
+    # The positions name the data as this round found it, and a removal moves
+    # every item behind it. They are translated here, before anything is
+    # written: a translation taken afterwards would count this round's own
+    # removal as well. The walk below keeps using `loc`, the positions the data
+    # has, and `reported` follows it wherever it resolves a placeholder.
+    reported = undo.origin_loc(raw_obj, loc) if undo is not None else loc
+    error.loc = reported
 
     # handle root error
     if not loc:
@@ -362,10 +480,11 @@ def _repair_once(
                 return raw_obj, error
             key = failing_key
 
-            # fix loc, the rest of it may still hold markers: the location is
-            # rendered once, at the delivery point
-            loc = loc[:i] + (key,) + loc[i + 1:]
-            error.loc = loc
+            # The entry was reported at the placeholder; below it the path is as
+            # the parser wrote it, so only this segment changes. The location is
+            # rendered once, at the delivery point.
+            reported = reported[:i] + (key,) + reported[i + 1:]
+            error.loc = reported
             if is_last:
                 # The entry may be an array holding more items than its model
                 # reads, e.g. a dict of `array_like` structs
@@ -397,6 +516,14 @@ def _repair_once(
                 except KeyError:
                     # this should happen, unless raw_obj and error.loc don't match
                     return NODEFAULT, error
+                if undo is not None:
+                    # The placeholder this branch resolved is what stopped the
+                    # translation taken above, so the positions below it are
+                    # translated here, where the data they name is reachable. The
+                    # path below the placeholder is the one the parser wrote: the
+                    # loop reads `loc`, which nothing rewrites.
+                    reported = reported[:i + 1] + undo.origin_loc(obj, loc[i + 1:])
+                    error.loc = reported
                 model = child_model
                 continue
 
@@ -427,10 +554,10 @@ def _repair_once(
                 return raw_obj, error
             key = failing_key
 
-            # fix loc, the rest of it may still hold markers: the location is
-            # rendered once, at the delivery point
-            loc = loc[:i] + (key,) + loc[i + 1:]
-            error.loc = loc
+            # The key was reported at the `...key` placeholder, and it is the
+            # last segment: the location is rendered once, at the delivery point
+            reported = reported[:i] + (key,) + reported[i + 1:]
+            error.loc = reported
 
             if is_last:
                 # fix obj
@@ -782,7 +909,7 @@ def _give_up(model, guess_default, errors, undo):
         model (type): The target type to decode into.
         guess_default (bool): Defaults to False, see `_repair_once`
         errors (list[ErrorInfoDetail]): The errors collected so far
-        undo (_Undo | None): The journal of the caller's object, None when the
+        undo (_RepairJournal | None): The journal of the caller's object, None when the
             object is freshly decoded and nobody else holds it
 
     Returns:
@@ -820,9 +947,11 @@ def _handle_obj_repair(
         raw_spans (dict | None): Map of repaired item bytes to the original
             ones, from the unicode repair of the payload. Defaults to None,
             nothing is restored.
-        undo (_Undo | None): The journal of the object the caller passed in, so
-            a repair that gives up leaves that object as it was. Defaults to
-            None, the object belongs to the library and is discarded anyway.
+        undo (_RepairJournal | None): The journal of the object the caller passed in.
+            A repair that gives up puts that object back when the journal is
+            restorable, and every error it reports names the positions the
+            object had before the repair. Defaults to None, the object belongs
+            to the library and is discarded anyway.
 
     Returns:
         tuple[any, list[ErrorInfoDetail]]: (result, errors) validated result and a
@@ -894,9 +1023,8 @@ def _handle_obj_repair(
                     ErrorInfoDetail(const.MSG_LOCATION_CONFLICT, type=ErrorType.INPUT_REJECTED, loc=()))
                 return _give_up(model, guess_default, collected_errors, undo)
             if error is not NODEFAULT:
-                # The walk is done with this error, it is handed back to the
-                # caller from here on: the location is rendered now, and only a
-                # round that did not give up counts as a located one
+                # The walk is done with this error: the location is rendered now,
+                # and only a round that did not give up counts as a located one
                 collected_errors.append(_collected_detail(error, raw_obj is not NODEFAULT))
 
             # repair failed
@@ -1151,7 +1279,8 @@ def load_json_with_default(
             _, _, options = get_decoder_model(
                 model_or_decoder, JsonDecoder, {'str_keys': True}, 'load_json_with_default')
             raw_obj, new_errors = _handle_obj_repair(
-                raw_obj, model, e, guess_default=guess_default, kwargs=options, codec='json', decoder=decoder)
+                raw_obj, model, e, guess_default=guess_default, kwargs=options, codec='json', decoder=decoder,
+                undo=_RepairJournal(restorable=False))
             collected_errors.extend(new_errors)
             return raw_obj, collected_errors
         except DecodeError as error:
@@ -1321,7 +1450,8 @@ def load_msgpack_with_default(
                     model_or_decoder, MsgpackDecoder, None, 'load_msgpack_with_default')
                 return _handle_obj_repair(
                     raw_obj, model, error, guess_default=guess_default, kwargs=options,
-                    codec='msgpack', decoder=decoder, raw_spans=raw_spans)
+                    codec='msgpack', decoder=decoder, raw_spans=raw_spans,
+                    undo=_RepairJournal(restorable=False))
         else:
             # Malformed msgpack, there is no value to repair
             result, errors = _handle_root_error(model, error, guess_default=guess_default)
@@ -1468,6 +1598,8 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
             snapshot = _attribute_snapshot(data, model, is_struct_like(model))
             if snapshot is not None:
                 return _handle_obj_repair(
-                    snapshot, model, e, guess_default=guess_default, kwargs=options)
+                    snapshot, model, e, guess_default=guess_default, kwargs=options,
+                    undo=_RepairJournal(restorable=False))
         return _handle_obj_repair(
-            data, model, e, guess_default=guess_default, kwargs=options, undo=_Undo())
+            data, model, e, guess_default=guess_default, kwargs=options,
+            undo=_RepairJournal(restorable=True))
