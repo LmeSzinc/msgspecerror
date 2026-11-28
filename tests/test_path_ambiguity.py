@@ -208,12 +208,14 @@ class TestBracketNonNumeric:
 
 
 # ======================================================================
-# Section 5.3 — Empty-string field names (known limitation)
+# Section 5.3 — Empty-string field names
 #
 # rename="" inserts an empty path component (`$.`). Multiple
 # consecutive empty renames produce multiple empty components (`$..`).
-# The parser should preserve empty field names, but doesn't — empty
-# segments are filtered out by `_path_split_part`'s `if part:` guard.
+# `_path_split_part` keeps the middle and trailing empty segments, so `n`
+# consecutive dots become `n` empty names. A path written with a dot is
+# therefore three empty names, not the `...` dict placeholder: only a
+# `[...]` in the text is a dict value.
 # ======================================================================
 
 class TestEmptyFieldName:
@@ -248,6 +250,15 @@ class TestEmptyFieldName:
         # === Empty + field name ===
         ("Expected `int`, got `str` - at `$..name`", ("", "name")),
         ("Expected `int`, got `str` - at `$.name.`", ("name", "")),
+
+        # === Three or more consecutive empties ===
+        # `$...` is three empty names; the `...` dict placeholder is always
+        # written as `[...]`, never as a bare run of dots.
+        ("Expected `int`, got `str` - at `$...`", ("", "", "")),
+        ("Expected `int`, got `str` - at `$.....`", ("", "", "", "", "")),
+        ("Expected `int`, got `str` - at `$...[...]`", ("", "", "", "...")),
+        ("Expected `int`, got `str` - at `$.[...]...`", ("", "...", "", "", "")),
+        ("Expected `int`, got `str` - at `$.data...`", ("data", "", "", "")),
     ])
     def test_empty_field_name(self, error, expected):
         """Empty field names (rename=\"\") are now correctly preserved."""

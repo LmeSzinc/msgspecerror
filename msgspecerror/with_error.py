@@ -21,7 +21,8 @@ from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 
 from .const import DECODE_ERRORS, MSG_RAW_FROM_MEMORY, T_NODEFAULT, ErrorType, T_json_data, T_msgpack_data
 from .parse_decoder import _type_error, get_decoder_model
-from .parse_error import ErrorInfo, ErrorInfoDetail, _has_placeholder, parse_msgspec_error
+from .parse_error import (
+    ErrorInfo, ErrorInfoDetail, _error_names_field, _has_placeholder, parse_msgspec_error)
 from .parse_model import get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
@@ -50,7 +51,7 @@ _ARRAY_ORIGINS = frozenset({list, tuple, set, frozenset})
 _NO_VALUE = object()
 
 
-def _missing_value(loc, index, keys):
+def _missing_value(loc, index, keys, error_type=None):
     """
     Result of a path that can not be walked any deeper.
 
@@ -61,6 +62,9 @@ def _missing_value(loc, index, keys):
         loc (tuple): Full error location
         index (int): Index of the segment that could not be walked
         keys (list): Segments resolved so far
+        error_type (ErrorType): Type of the error, which tells whether a
+            `...` / `...key` segment is a placeholder or a field name. Defaults
+            to None, read as "no such name"
 
     Returns:
         tuple[list, Any] | NODEFAULT: (keys, `_NO_VALUE`) when the tail is literal
@@ -68,8 +72,13 @@ def _missing_value(loc, index, keys):
             holds a placeholder
     """
     tail = loc[index:]
-    if _has_placeholder(tail):
-        return NODEFAULT
+    last_offset = len(tail) - 1
+    for offset, part in enumerate(tail):
+        if part not in ('...', '...key'):
+            continue
+        # A field can be called `...`: a name is not a placeholder
+        if not (offset == last_offset and _error_names_field(error_type)):
+            return NODEFAULT
     # A tail that is not made of positions and names is no location either:
     # handing it back would describe a path that never existed
     for part in tail:
@@ -97,7 +106,10 @@ def _unresolved_detail(error):
         ErrorInfoDetail: The location as it can be handed back, and
             `error_value` unset. `loc` is `()` when it is not a usable path. A
             detail that already carries `loc_resolved` keeps the answer of the
-            walk that produced it
+            walk that produced it. An error that was never walked is concrete
+            only as far as its text can tell: for a missing or unknown field the
+            trailing name is literal, while everything before it may still hold
+            a placeholder.
     """
     loc = error.loc
     loc_type = type(loc)
@@ -119,11 +131,13 @@ def _unresolved_detail(error):
     # be the string `...` itself, so placeholder text alone does not say whether
     # a placeholder was left behind. A detail that has been walked already knows,
     # and that answer stands even when this walk could not confirm it.
-    # An error that was never walked only has msgspec's own path, and there `...`
-    # / `...key` is how a dict entry is written down: msgspec never spells a real
-    # key out, so reading that text is exact.
     if isinstance(error, ErrorInfoDetail):
         loc_resolved = error.loc_resolved
+    elif loc and error.type in (ErrorType.MISSING_FIELD, ErrorType.UNKNOWN_FIELD):
+        # The message names the field itself, and msgspec never spells a dict
+        # key out, so the last segment is a literal name. Only the path before
+        # it can still hold a placeholder.
+        loc_resolved = not _has_placeholder(loc[:-1])
     else:
         loc_resolved = not _has_placeholder(loc)
     return ErrorInfoDetail(
@@ -131,7 +145,7 @@ def _unresolved_detail(error):
         loc_resolved=loc_resolved)
 
 
-def _resolve_loc(loc, data, model, options):
+def _resolve_loc(loc, data, model, options, error_type=None):
     """
     Resolve the placeholders of an error location against the raw data.
 
@@ -141,6 +155,9 @@ def _resolve_loc(loc, data, model, options):
         model: Type that was being converted into
         options (dict): Extra keyword arguments for `convert`, the same ones the
             call that failed used
+        error_type (ErrorType): Type of the error, which tells whether the last
+            segment is a placeholder or a field name. Defaults to None, read as
+            "no such name": every `...` is then a placeholder
 
     Returns:
         tuple[list, Any] | NODEFAULT: (keys, value) with every placeholder
@@ -168,7 +185,7 @@ def _resolve_loc(loc, data, model, options):
             model_kind = None
 
         # 1. A dict value, msgspec reports it as `...`
-        if part == '...':
+        if part == '...' and not (is_last and _error_names_field(error_type)):
             if not _is_mapping(obj) or not args or len(args) < 2:
                 # A placeholder needs a dict model with a key and a value type
                 return NODEFAULT
@@ -183,7 +200,7 @@ def _resolve_loc(loc, data, model, options):
             continue
 
         # 2. A dict key, msgspec reports it as `...key`, always the last segment
-        if part == '...key':
+        if part == '...key' and not (is_last and _error_names_field(error_type)):
             if not is_last or not _is_mapping(obj) or not args:
                 return NODEFAULT
             key = _find_failing_dict_key(obj, args[0], options)
@@ -219,7 +236,7 @@ def _resolve_loc(loc, data, model, options):
             try:
                 obj = obj[part]
             except (IndexError, KeyError, TypeError):
-                return _missing_value(loc, index, keys)
+                return _missing_value(loc, index, keys, error_type)
             keys.append(part)
             value = obj
             model = _get_index_model(origin, args, part, known_struct_type=model_kind)
@@ -245,16 +262,16 @@ def _resolve_loc(loc, data, model, options):
                     # fabricates the value of a missing key, while msgspec still
                     # reports the field as missing
                     if part not in obj:
-                        return _missing_value(loc, index, keys)
+                        return _missing_value(loc, index, keys, error_type)
                     obj = obj[part]
                 except (KeyError, TypeError):
                     # e.g. a field missing from the data
-                    return _missing_value(loc, index, keys)
+                    return _missing_value(loc, index, keys, error_type)
             elif options.get('from_attributes'):
                 try:
                     obj = getattr(obj, part)
                 except (AttributeError, TypeError):
-                    return _missing_value(loc, index, keys)
+                    return _missing_value(loc, index, keys, error_type)
             else:
                 return NODEFAULT
             keys.append(part)
@@ -385,7 +402,7 @@ def _resolve_error_with(error, data, model, options):
     # answered with NODEFAULT at every step of the walk, and anything else that
     # escapes is a bug of ours. Swallowing it would hide that bug from the
     # tests instead of reporting it.
-    resolved = _resolve_loc(loc, data, model, options)
+    resolved = _resolve_loc(loc, data, model, options, error_type=error.type)
 
     if resolved is NODEFAULT:
         return _unresolved_detail(error)

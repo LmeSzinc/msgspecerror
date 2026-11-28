@@ -12,7 +12,7 @@ from .locate import (
     _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
 from .parse_decoder import _type_error, get_decoder_model
-from .parse_error import ErrorInfo, parse_msgspec_error
+from .parse_error import ErrorInfo, _error_names_field, parse_msgspec_error
 from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
 from .parse_position import get_position_count
@@ -356,7 +356,7 @@ def _repair_once(
 
         # 1. Invalid dict value
         # msgspec does not tell which key is invalid, just giving placeholder '...', we need to find the exact key
-        if part == '...':
+        if part == '...' and not (is_last and _error_names_field(error.type)):
             if not _is_writable_mapping(obj):
                 # Error path `...` implies a dict, but obj doesn't match.
                 return NODEFAULT, error
@@ -426,7 +426,7 @@ def _repair_once(
 
         # 2. Invalid dict key
         # '...key' is our special defined key to distinguish type error on key and on value
-        if part == '...key':
+        if part == '...key' and not (is_last and _error_names_field(error.type)):
             if not _is_writable_mapping(obj):
                 # Error path `...` implies a dict, but obj doesn't match.
                 return NODEFAULT, error

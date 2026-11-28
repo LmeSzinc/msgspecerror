@@ -482,6 +482,48 @@ class TestEdgeCases:
 
 
 # ======================================================================
+# Location segments are always int or str
+# ======================================================================
+
+class TestSegmentTypes:
+    """
+    Every segment of a location is an int or a str.
+
+    The dict value marker used while splitting a path is an internal object, and
+    it must be translated before any location is built: a location is part of the
+    public surface, and an object in it would make `msgspec.json.encode(error)`
+    fail. The type check alone does not catch one, so the invariant is asserted
+    here over every path shape the parser produces.
+    """
+
+    @pytest.mark.parametrize("error_string", [
+        "Expected `int`, got `str` - at `$.m[...]`",
+        "Expected `int`, got `str` - at `$.m[...].k`",
+        "Expected `int`, got `str` - at `$.[...]`",
+        "Expected `int`, got `str` - at `$...[...]`",
+        "Expected `int`, got `str` - at `$.a.b[0].c`",
+        "Expected `int`, got `str` - at `$...`",
+        "Expected `int`, got `str` - at `$....`",
+        "Expected `int`, got `str` - at `$.`",
+        "Expected `int`, got `str` - at `$.a`",
+        "Expected `int`, got `str` - at `$[0][1]`",
+    ])
+    def test_only_int_or_str(self, error_string):
+        for part in get_error_path(error_string):
+            assert type(part) in (int, str), f'{part!r} from {error_string!r}'
+
+    @pytest.mark.parametrize("path", [
+        'm[...].k', '[...]', '[...][...]', '...[...]', 'a.b', '', '...',
+    ])
+    def test_split_has_no_marker_left(self, path):
+        """The private splitter translates its marker before yielding."""
+        from msgspecerror.parse_path import _path_split
+
+        for part in _path_split(path):
+            assert type(part) in (int, str), f'{part!r} from {path!r}'
+
+
+# ======================================================================
 # Stress tests
 # ======================================================================
 

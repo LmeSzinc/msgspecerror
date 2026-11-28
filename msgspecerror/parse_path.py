@@ -3,18 +3,36 @@ KEY_at_key_in = ' - at `key` in `$'
 KEY_at_check = '- at `$'
 
 
+class _DictValueMarker:
+    """
+    Path component standing for a `[...]` dict value.
+
+    The marker is not the string `...`: a field name may be that literal text,
+    and `$...` is three empty field names, not a dict value. Only this marker
+    becomes a `...` placeholder segment; any `...` written in the path is a
+    name and is split as one.
+    """
+    __slots__ = ()
+
+    def __repr__(self):
+        return 'DICT_VALUE'
+
+
+_DICT_VALUE = _DictValueMarker()
+
+
 def _path_split_key(path):
     """
     Args:
         path (str): [...].RepairThreshold[0].value
 
     Yields:
-        str: ..., RepairThreshold[0].value
+        str | _DictValueMarker: ..., RepairThreshold[0].value
     """
     if '[...]' in path:
         for index, part in enumerate(path.split('[...]')):
             if index:
-                yield '...'
+                yield _DICT_VALUE
             if part:
                 yield part
     # no dict key
@@ -98,8 +116,10 @@ def _path_split(path):
         str | int:
     """
     for field_index_key in _path_split_key(path):
-        if field_index_key == '...':
-            yield field_index_key
+        if field_index_key is _DICT_VALUE:
+            # Only the marker is a placeholder. The text `...` is a name: it is
+            # three empty field names when split, never a dict value.
+            yield '...'
             continue
         for field_index in _path_split_index(field_index_key):
             if type(field_index) is int:

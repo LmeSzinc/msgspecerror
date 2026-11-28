@@ -61,6 +61,30 @@ def _has_placeholder(loc):
     return PLACEHOLDER_VALUE in loc or PLACEHOLDER_KEY in loc
 
 
+def _error_names_field(error_type):
+    """
+    Check whether an error reports a field by writing its name into the path.
+
+    A missing field and an unknown field are reported by naming the field
+    itself, so the trailing segment of such a location is that name, whatever
+    it spells: a field may be called `...` or `...key`, and reading that name
+    as a placeholder points at the wrong entry. Every other message writes a
+    dict entry as a placeholder and never spells the real key out, so there
+    the same text is the placeholder.
+
+    Only the error type is judged here. Whether the segment in hand is the
+    trailing one is known to the caller, which is walking the location, so it
+    is combined there.
+
+    Args:
+        error_type (ErrorType): Type of the error the location belongs to
+
+    Returns:
+        bool: True when the error spells a field name out at the end of the path
+    """
+    return error_type is ErrorType.MISSING_FIELD or error_type is ErrorType.UNKNOWN_FIELD
+
+
 class ErrorInfo(Struct, omit_defaults=True):
     # Raw error message
     msg: str
