@@ -22,6 +22,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The high interpreters run on the current images, tracking the -latest
+        # label. 3.8 and 3.9 are the exception: ubuntu-latest is 26.04 now and
+        # setup-python publishes no build below 3.10 for it, so the two low
+        # interpreters are not part of the cartesian product and the include
+        # list below adds them on the older images that still serve them.
         os:
         - ubuntu-latest
         - macos-latest
@@ -31,8 +36,6 @@ jobs:
         # builds msgspec publishes wheels for. A 3.13t interpreter is not
         # listed: msgspec has no cp313t wheel, so there would be nothing to
         # install on it.
-        - "3.8"
-        - "3.9"
         - "3.10"
         - "3.11"
         - "3.12"
@@ -41,6 +44,25 @@ jobs:
         - "3.15"
         - "3.14t"
         - "3.15t"
+        include:
+        # The old image for each platform that still serves the two low
+        # interpreters. setup-python answers linux from a per-ubuntu archive
+        # (the last 3.8 is 3.8.18 and the last 3.9 is 3.9.25, built for 20.04,
+        # 22.04 and 24.04, nothing for 26.04) and windows from a self contained
+        # zip, so only the linux side is tied to the image version. macOS 15
+        # arm64 is the oldest macOS image offered and it builds 3.8.10 / 3.9.13.
+        - os: ubuntu-22.04
+          python-version: "3.8"
+        - os: windows-2022
+          python-version: "3.8"
+        - os: macos-15
+          python-version: "3.8"
+        - os: ubuntu-22.04
+          python-version: "3.9"
+        - os: windows-2022
+          python-version: "3.9"
+        - os: macos-15
+          python-version: "3.9"
 
     steps:
     - name: Checkout code
