@@ -48,6 +48,20 @@ class Point:
     x: int
 
 
+# A PEP 585 alias is subscriptable only from Python 3.9, and a decorator argument
+# is evaluated while this module is imported: collecting the cases behind the
+# version guard is what keeps 3.8 from failing the import of the whole suite
+# with `TypeError: 'type' object is not subscriptable`.
+BUILTIN_TUPLE_ALIASES = []
+if sys.version_info >= (3, 9):
+    BUILTIN_TUPLE_ALIASES = [
+        (tuple[int, str], 2),
+        (tuple[()], 0),
+        (tuple[int, ...], NODEFAULT),
+        (Annotated[tuple[int, str], "meta"], 2),
+    ]
+
+
 class TestGetTuplePositionCount:
     """`get_tuple_position_count` is the one place the fixed-position rule lives.
 
@@ -85,12 +99,7 @@ class TestGetTuplePositionCount:
         assert get_tuple_position_count(*origin_args(typehint)) == 2
 
     @pytest.mark.skipif(sys.version_info < (3, 9), reason="PEP 585 aliases need Python 3.9+")
-    @pytest.mark.parametrize("typehint, expected", [
-        (tuple[int, str], 2),
-        (tuple[()], 0),
-        (tuple[int, ...], NODEFAULT),
-        (Annotated[tuple[int, str], "meta"], 2),
-    ])
+    @pytest.mark.parametrize("typehint, expected", BUILTIN_TUPLE_ALIASES)
     def test_a_builtin_alias(self, typehint, expected):
         """A PEP 585 alias passes `isinstance(..., type)` yet is no tuple subclass."""
         assert get_tuple_position_count(*origin_args(typehint)) == expected
