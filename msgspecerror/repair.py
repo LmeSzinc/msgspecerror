@@ -12,9 +12,12 @@ from .locate import (
     _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
 from .parse_decoder import _type_error, get_decoder_model
-from .parse_error import ErrorInfo, _error_names_field, parse_msgspec_error
+from .parse_error import (
+    ErrorInfo, _UNKNOWN_FIELD, _parse_msgspec_error_marked, _render_error,
+    parse_msgspec_error)
 from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
+from .parse_path import _DICT_KEY, _DICT_VALUE
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
@@ -191,7 +194,7 @@ def _resolve_union_member(model_args, part, obj, unknown_field=False):
             kind is handed back because naming it is what found the member, and
             the caller would otherwise look it up again.
     """
-    if part == '...' or part == '...key':
+    if part is _DICT_VALUE or part is _DICT_KEY:
         # A dict value / key placeholder, msgspec allows at most one dict type in a union
         for arg in model_args:
             if arg is UnsetType:
@@ -247,48 +250,15 @@ def _resolve_union_member(model_args, part, obj, unknown_field=False):
     return fallback
 
 
-def _walkable_error(error):
-    """
-    Return an error whose location the repair walk can read.
-
-    A location is a tuple of segments and the walk reads every one of them as a
-    key. A `str`, a `dict` or a scalar can not be walked at all, and a `bool`
-    would be read as the index `1`: a hand-built `ErrorInfo` or a corrupted
-    parser can hand one over, and the error is then reported as the root one
-    instead of raising mid-repair. Only the failure path calls this, and the
-    caller's error is never rewritten: a fresh copy is returned when the
-    location has to change.
-
-    Args:
-        error (ErrorInfo): The error to judge
-
-    Returns:
-        ErrorInfo: `error` itself when its location is walkable, a copy with an
-            empty location otherwise
-    """
-    loc = error.loc
-    loc_type = type(loc)
-    if loc_type is list:
-        # A list is the same path, only the type does not promise a tuple
-        return ErrorInfo(msg=error.msg, type=error.type, loc=tuple(loc), ctx=error.ctx)
-    if loc_type is not tuple:
-        return ErrorInfo(msg=error.msg, type=error.type, ctx=error.ctx)
-    for part in loc:
-        part_type = type(part)
-        # `part_type is int` is False for bool, which is not an index
-        if part_type is not int and part_type is not str:
-            return ErrorInfo(msg=error.msg, type=error.type, ctx=error.ctx)
-    return error
-
-
 def _repair_once(
         raw_obj, model, error: ErrorInfo, guess_default=False, kwargs=None, undo=None
 ) -> "tuple[Any, ErrorInfo | Type[NODEFAULT]]":
     """
     Args:
-        raw_obj:
-        model:
-        error:
+        raw_obj (Any): The data to repair, walked in place
+        model (Any): The model the data is validated against
+        error (ErrorInfo): The error to repair, straight from the parse layer, so
+            its location is a marked tuple
         guess_default (bool): Defaults to False.
             If False, a dict entry or list item that fails validation is deleted
                 as the minimal repair.
@@ -305,13 +275,13 @@ def _repair_once(
             If repair failed, obj will be NODEFAULT.
             If this error is not consider as an error, error will be NODEFAULT and won't be collected.
     """
-    # A location is a tuple of segments, and the walk below reads every one of
-    # them as a key: one that is not is reported as the root error instead of
-    # raising mid-repair
-    error = _walkable_error(error)
+    # The error comes from the parse layer, so its location is a marked tuple
+    # already: a dict placeholder is the marker, a field named `...` is a plain
+    # segment, and the walk below decides on the marker alone
+    loc = error.loc
 
     # handle root error
-    if not error.loc:
+    if not loc:
         # The root value may itself be an array holding more items than its model
         # reads, e.g. an `array_like` struct with `forbid_unknown_fields`
         if _trim_extra_items(raw_obj, model, error, undo):
@@ -321,13 +291,12 @@ def _repair_once(
 
     # handle errors in deep path
     obj = raw_obj
-    list_loc = [loc for loc in error.loc]
-    last_index = len(list_loc) - 1
+    last_index = len(loc) - 1
     # The data and key of the innermost list/dict level we have stepped into, the entry is
     # popped when the value inside it can't be repaired
     last_collection_data = None
     last_collection_key = None
-    for i, part in enumerate(list_loc):
+    for i, part in enumerate(loc):
         is_last = i == last_index
 
         # A field typehint may be wrapped (Annotated, NewType, Final), msgspec decodes
@@ -356,7 +325,7 @@ def _repair_once(
 
         # 1. Invalid dict value
         # msgspec does not tell which key is invalid, just giving placeholder '...', we need to find the exact key
-        if part == '...' and not (is_last and _error_names_field(error.type)):
+        if part is _DICT_VALUE:
             if not _is_writable_mapping(obj):
                 # Error path `...` implies a dict, but obj doesn't match.
                 return NODEFAULT, error
@@ -387,9 +356,10 @@ def _repair_once(
                 return raw_obj, error
             key = failing_key
 
-            # fix loc
-            loc = error.loc
-            error.loc = loc[:i] + (key,) + loc[i + 1:]
+            # fix loc, the rest of it may still hold markers: the location is
+            # rendered once, at the delivery point
+            loc = loc[:i] + (key,) + loc[i + 1:]
+            error.loc = loc
             if is_last:
                 # The entry may be an array holding more items than its model
                 # reads, e.g. a dict of `array_like` structs
@@ -426,7 +396,7 @@ def _repair_once(
 
         # 2. Invalid dict key
         # '...key' is our special defined key to distinguish type error on key and on value
-        if part == '...key' and not (is_last and _error_names_field(error.type)):
+        if part is _DICT_KEY:
             if not _is_writable_mapping(obj):
                 # Error path `...` implies a dict, but obj doesn't match.
                 return NODEFAULT, error
@@ -451,9 +421,10 @@ def _repair_once(
                 return raw_obj, error
             key = failing_key
 
-            # fix loc
-            loc = error.loc
-            error.loc = loc[:i] + (key,) + loc[i + 1:]
+            # fix loc, the rest of it may still hold markers: the location is
+            # rendered once, at the delivery point
+            loc = loc[:i] + (key,) + loc[i + 1:]
+            error.loc = loc
 
             if is_last:
                 # fix obj
@@ -635,7 +606,7 @@ def _repair_once(
                 # msgspec stops at the first unknown field, so the values behind
                 # it are still in the object, and the next round reports whatever
                 # else is wrong with this row.
-                if error.type is ErrorType.UNKNOWN_FIELD:
+                if error.type is _UNKNOWN_FIELD:
                     if undo is not None:
                         undo.touch(obj)
                     try:
@@ -812,10 +783,7 @@ def _handle_obj_repair(
     Returns:
         tuple[any, list[ErrorInfo]]:
     """
-    error = parse_msgspec_error(error)
-    # `_pin_raw()` below indexes the segments and `_repair_once()` iterates them,
-    # so only a walkable location may go further
-    error = _walkable_error(error)
+    error = _parse_msgspec_error_marked(error)
     # `codec is None` means the failed call was `convert`, the only direction
     # that rejects an already decoded object at a `msgspec.Raw` field. A load
     # family fails inside the typed decoder instead, which takes the payload
@@ -837,7 +805,7 @@ def _handle_obj_repair(
                 # The raw field was ahead of another error. The re-encoded object
                 # has the same shape, so its location is usable and the repair
                 # goes on instead of giving up on the entry.
-                error = parse_msgspec_error(rebuild_error)
+                error = _parse_msgspec_error_marked(rebuild_error)
                 from_convert = False
                 # The decoder rejects a raw field as well, so this msgspec can
                 # not build the model from the object either
@@ -864,7 +832,7 @@ def _handle_obj_repair(
                 if codec is None:
                     rejected = ErrorInfo(const.MSG_RAW_FROM_MEMORY, type=ErrorType.INPUT_REJECTED, loc=())
                     return _give_up(model, guess_default, [rejected], undo)
-                collected_errors.append(error)
+                collected_errors.append(_render_error(error))
                 return _give_up(model, guess_default, collected_errors, undo)
             raw_obj = filled
         else:
@@ -872,7 +840,9 @@ def _handle_obj_repair(
             raw_obj, error = _repair_once(
                 raw_obj, model, error, guess_default=guess_default, kwargs=kwargs, undo=undo)
             if error is not NODEFAULT:
-                collected_errors.append(error)
+                # The walk is done with this error, it is handed back to the
+                # caller from here on: the location is rendered now
+                collected_errors.append(_render_error(error))
 
             # repair failed
             if raw_obj is NODEFAULT:
@@ -882,7 +852,7 @@ def _handle_obj_repair(
         try:
             return convert(raw_obj, model, **(kwargs or {})), collected_errors
         except ValidationError as e:
-            error = parse_msgspec_error(e)
+            error = _parse_msgspec_error_marked(e)
             from_convert = True
             if error.ctx.may_raw_rejection:
                 # Another raw field, the loop fills it in the next round
@@ -913,7 +883,7 @@ def _handle_root_error(
     Returns:
         tuple[any, list[ErrorInfo]]:
     """
-    collected_errors = [parse_msgspec_error(error)]
+    collected_errors = [_render_error(_parse_msgspec_error_marked(error))]
     # try if model can be default constructed
     return get_default(model, guess_default=guess_default, return_obj=True), collected_errors
 

@@ -27,9 +27,10 @@ from typing import Any, Dict, List
 from msgspec import NODEFAULT, DecodeError, EncodeError, Raw, ValidationError, convert
 from msgspec.msgpack import decode as decode_msgpack, encode as encode_msgpack
 
-from .parse_error import parse_msgspec_error
+from .parse_error import _parse_msgspec_error_marked
 from .parse_model import get_field_typehint, is_arraylike
 from .parse_msgpack import AMBIGUOUS_SPAN, MISSING
+from .parse_path import _DICT_VALUE
 from .parse_position import get_tuple_position_count
 from .parse_type import is_struct_like, origin_args, unwrap_model, unwrap_typehint
 
@@ -486,7 +487,7 @@ def _pin_raw(value, loc, model, encoder=None, raw_spans=None):
 
     Args:
         value (Any): The value to copy
-        loc (tuple): Location to pin, taken from an error message
+        loc (tuple): Location to pin, a marked tuple from the parse layer
         model (Any): Typehint `value` was validated against
         encoder (callable): Encodes the value at `loc` into the bytes the raw
             field should hold. Defaults to None, an empty `Raw` is written, which
@@ -517,7 +518,7 @@ def _pin_raw(value, loc, model, encoder=None, raw_spans=None):
     model = unwrap_typehint(model)
     origin, args = origin_args(model)
 
-    if part == '...':
+    if part is _DICT_VALUE:
         # A dict value failure, the failing key is unknown, pin every entry
         if not _is_mapping(value):
             return NODEFAULT
@@ -614,7 +615,7 @@ def _validate_by_decode(value, model, kwargs):
     try:
         decode_msgpack(packed, type=model, **options)
     except ValidationError as e:
-        return parse_msgspec_error(e)
+        return _parse_msgspec_error_marked(e)
     except (DecodeError, TypeError):
         # The model is not a type msgspec can decode into
         return NODEFAULT
@@ -643,7 +644,9 @@ def _validate_entry(value, model, kwargs):
     Returns:
         ErrorInfo | None | NODEFAULT: The first error that is not the artifact of
             validating a decoded object, None when the raw fields are the only
-            complaint, NODEFAULT when the value can't be judged
+            complaint, NODEFAULT when the value can't be judged. The location
+            holds the placeholder markers of the parse layer, so a caller that
+            walks it does not read the message again
     """
     original = value
     previous_loc = None
@@ -651,7 +654,7 @@ def _validate_entry(value, model, kwargs):
         try:
             convert(value, type=model, **kwargs)
         except ValidationError as e:
-            error = parse_msgspec_error(e)
+            error = _parse_msgspec_error_marked(e)
             # `convert` only, so a raw-shaped error is the artifact of validating
             # an already decoded object
             if not error.ctx.may_raw_rejection:
@@ -763,7 +766,7 @@ def _find_failing_dict_value(obj, value_model, kwargs=None):
     try:
         convert(list(obj.values()), type=item_model, **kwargs)
     except ValidationError as e:
-        error = parse_msgspec_error(e)
+        error = _parse_msgspec_error_marked(e)
         if error.ctx.may_raw_rejection:
             return _find_failing_dict_value_each(obj, value_model, kwargs)
         position = _position_of(error.loc)
@@ -836,7 +839,7 @@ def _find_failing_dict_key(obj, key_model, kwargs=None):
     try:
         convert([{key: None} for key in keys], type=List[key_dict_model], **kwargs)
     except ValidationError as e:
-        position = _position_of(parse_msgspec_error(e).loc)
+        position = _position_of(_parse_msgspec_error_marked(e).loc)
         if position is NODEFAULT:
             return NODEFAULT
         try:

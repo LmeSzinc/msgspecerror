@@ -13,7 +13,8 @@ import pytest
 
 from msgspecerror.const import ErrorType
 from msgspecerror.parse_ctx import ErrorCtx
-from msgspecerror.parse_error import get_error_path, parse_msgspec_error
+from msgspecerror.parse_error import parse_msgspec_error
+from msgspecerror.parse_path import get_error_path
 
 # ======================================================================
 # Helper

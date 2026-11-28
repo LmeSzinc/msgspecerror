@@ -4,11 +4,18 @@ from msgspec import NODEFAULT, UNSET, Struct, field, to_builtins
 
 from .const import MSGSPEC_0_22_PLUS, ErrorType
 from .parse_ctx import ErrorCtx, KEY_got, get_length_ctx, get_number_ctx, get_pattern_ctx
-from .parse_path import KEY_at, KEY_at_check, KEY_at_key_in, get_error_path
+from .parse_path import (
+    KEY_at, KEY_at_check, KEY_at_key_in, _DICT_KEY, _get_error_path_marked, _render_loc)
 
 # Placeholders msgspec leaves in an error path for a dict entry
 PLACEHOLDER_VALUE = '...'
 PLACEHOLDER_KEY = '...key'
+
+# The error types whose message names the field it is about. A member of a Python
+# `Enum` is read through `EnumMeta.__getattr__`, which is a Python call: these two
+# are compared on every location a walk reads, so they are bound once here instead
+_MISSING_FIELD = ErrorType.MISSING_FIELD
+_UNKNOWN_FIELD = ErrorType.UNKNOWN_FIELD
 
 
 def _loggable_value(value):
@@ -59,30 +66,6 @@ def _has_placeholder(loc):
         bool: True if the location still holds a placeholder
     """
     return PLACEHOLDER_VALUE in loc or PLACEHOLDER_KEY in loc
-
-
-def _error_names_field(error_type):
-    """
-    Check whether an error reports a field by writing its name into the path.
-
-    A missing field and an unknown field are reported by naming the field
-    itself, so the trailing segment of such a location is that name, whatever
-    it spells: a field may be called `...` or `...key`, and reading that name
-    as a placeholder points at the wrong entry. Every other message writes a
-    dict entry as a placeholder and never spells the real key out, so there
-    the same text is the placeholder.
-
-    Only the error type is judged here. Whether the segment in hand is the
-    trailing one is known to the caller, which is walking the location, so it
-    is combined there.
-
-    Args:
-        error_type (ErrorType): Type of the error the location belongs to
-
-    Returns:
-        bool: True when the error spells a field name out at the end of the path
-    """
-    return error_type is ErrorType.MISSING_FIELD or error_type is ErrorType.UNKNOWN_FIELD
 
 
 class ErrorInfo(Struct, omit_defaults=True):
@@ -229,9 +212,9 @@ def _make_error(error, error_type, ctx=NODEFAULT, expected=None, loc=None):
         expected (str | None): The expected type name, None when the message has
             no name to extract. An empty name is kept as an empty string, because
             that is what the message actually holds between the backticks.
-        loc (tuple | None): Parsed error location, from `get_error_path()`. Only
-            a type mismatch looks at it. Defaults to None, no location is known and
-            the key form is then not excluded.
+        loc (tuple | None): Parsed error location, from
+            `_get_error_path_marked()`. Only a type mismatch looks at it. Defaults
+            to None, no location is known and the key form is then not excluded.
 
     Returns:
         ErrorInfo
@@ -255,7 +238,12 @@ def _make_error(error, error_type, ctx=NODEFAULT, expected=None, loc=None):
     # so writing False here would create an `ErrorCtx` that was never there.
     if error_type is not ErrorType.TYPE_MISMATCH or expected is None:
         return err
-    if loc is not None and PLACEHOLDER_KEY in loc:
+    # A dict key placeholder sits at the end of a path and is a marker in a
+    # location the parse layer wrote: a type mismatch there is the key's own
+    # type, never a raw field, because the decoder rejects that key by itself.
+    # A field that is named `...key` is a plain segment, so it does not answer
+    # this question.
+    if loc is not None and _DICT_KEY in loc:
         return err
     if MSGSPEC_0_22_PLUS:
         hit = expected == 'raw'
@@ -272,11 +260,11 @@ def get_error_type(error, loc=None):
 
     Args:
         error (str): The error message
-        loc (tuple | None): Parsed error location, from `get_error_path()`. Used
-            to tell a dict key from a field when a type mismatch is classified,
-            which is what `ErrorCtx.may_raw_rejection` needs. When None it is
-            parsed here, and only for a type mismatch. The returned `ErrorInfo`
-            keeps `loc` empty, the caller sets it.
+        loc (tuple | None): Parsed error location, from
+            `_get_error_path_marked()`. Used to tell a dict key from a field when a
+            type mismatch is classified, which is what `ErrorCtx.may_raw_rejection`
+            needs. When None it is parsed here, and only for a type mismatch.
+            The returned `ErrorInfo` keeps `loc` empty, the caller sets it.
 
     Returns:
         ErrorInfo: Result with type and ctx set, loc is an empty tuple.
@@ -314,8 +302,9 @@ def get_error_type(error, loc=None):
             got_val = _extract_got(remain)
             if loc is None:
                 # The raw flag needs the path: a dict key can name a raw type
-                # and still be a real error
-                loc = get_error_path(error)
+                # and still be a real error. The marked form is used even here,
+                # so the flag is decided on the same spelling as everywhere else
+                loc = _get_error_path_marked(error)
             # `expected` goes into `_make_error`, it decides the raw flag
             err = _make_error(error, ErrorType.TYPE_MISMATCH, expected=expected, loc=loc)
             if got_val:
@@ -454,6 +443,72 @@ def get_error_type(error, loc=None):
     return ErrorInfo(msg=error, type=ErrorType.WRAPPED_ERROR)
 
 
+def _parse_msgspec_error_marked(error):
+    """
+    Parse an error, keeping the placeholders of its location marked.
+
+    The result is internal: `loc` holds `_DICT_VALUE` / `_DICT_KEY` where msgspec
+    wrote a placeholder, so a walker decides `part is _DICT_VALUE` instead of
+    comparing text, and no walker has to tokenize the message again to find out.
+    Only the delivery points render it, see `_render_error()`.
+
+    Args:
+        error (str | Exception): The raw error message, see parse_msgspec_error()
+
+    Returns:
+        ErrorInfo: The parsed error, its location holds markers
+    """
+    msg = str(error)
+    marked = _get_error_path_marked(msg)
+    # msgspec wraps a ValueError / TypeError raised by user code in a
+    # `ValidationError` and sets the original exception as the cause, see
+    # `ms_maybe_wrap_validation_error()`. Such a message is the user's own text,
+    # not one of msgspec's, so classifying it by its shape would be wrong: a
+    # `dec_hook` that raises `ValueError('Expected `raw`, got `int`')` must not
+    # be read as a raw field rejection.
+    if getattr(error, '__cause__', None) is not None:
+        result = ErrorInfo(msg=msg, type=ErrorType.WRAPPED_ERROR)
+    else:
+        # The type is decided on the marked location: it compares segments to
+        # the text msgspec writes, and `_make_error()` knows both spellings
+        result = get_error_type(msg, marked)
+    result.loc = marked
+    return result
+
+
+def _render_error(error):
+    """
+    Copy an error whose location holds markers, rendering every marker as text.
+
+    This is the boundary between the internal representation and a value handed
+    to a caller: a public location holds `int` / `str` only, so it can be JSON
+    encoded and compared to the text msgspec wrote. An error without a marker is
+    returned as it is, so the common case allocates nothing, and rendering twice
+    gives the same answer.
+
+    Args:
+        error (ErrorInfo): The error to render
+
+    Returns:
+        ErrorInfo: `error` itself when its location holds no marker, a rendered
+            copy of the same kind otherwise
+    """
+    loc = error.loc
+    if type(loc) is not tuple:
+        # Not a path, so no marker: a caller rejects it as it is
+        return error
+    rendered = _render_loc(loc)
+    if rendered is loc:
+        return error
+    if isinstance(error, ErrorInfoDetail):
+        # A detail promises more than a location, and the copy has to keep it
+        return ErrorInfoDetail(
+            msg=error.msg, type=error.type, loc=rendered, ctx=error.ctx,
+            error_value=error.error_value, loc_resolved=error.loc_resolved,
+            error_value_resolved=error.error_value_resolved)
+    return ErrorInfo(msg=error.msg, type=error.type, loc=rendered, ctx=error.ctx)
+
+
 def parse_msgspec_error(error: Union[str, Exception]) -> ErrorInfo:
     """
     Parse plain text error message like "Expected `int`, got `str` - at `$.user.profile.age`"
@@ -501,19 +556,9 @@ def parse_msgspec_error(error: Union[str, Exception]) -> ErrorInfo:
             ...     print(f"type={err.type}, ge={err.ctx.ge}")
             type=<ErrorType.NUMERIC_CONSTRAINT>, ge=18
     """
-    msg = str(error)
-    # The path is parsed once and handed over, so the raw flag is decided on the
-    # same location the caller sees
-    loc = get_error_path(msg)
-    # msgspec wraps a ValueError / TypeError raised by user code in a
-    # `ValidationError` and sets the original exception as the cause, see
-    # `ms_maybe_wrap_validation_error()`. Such a message is the user's own text,
-    # not one of msgspec's, so classifying it by its shape would be wrong: a
-    # `dec_hook` that raises `ValueError('Expected `raw`, got `int`')` must not
-    # be read as a raw field rejection.
-    if getattr(error, '__cause__', None) is not None:
-        result = ErrorInfo(msg=msg, type=ErrorType.WRAPPED_ERROR)
-    else:
-        result = get_error_type(msg, loc)
-    result.loc = loc
-    return result
+    info = _parse_msgspec_error_marked(error)
+    # The error was just built here and nobody else holds it, so the location is
+    # rendered in place: the same value without a second Struct. A location
+    # without a marker is returned by `_render_loc()` as it is
+    info.loc = _render_loc(info.loc)
+    return info

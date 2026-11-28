@@ -480,6 +480,79 @@ class TestInputContract:
         assert detail.ctx == error.ctx
 
 
+class TestMarkOnce:
+    """A location is marked in one pass, and a caller's message is never read."""
+
+    def _count_parses(self, monkeypatch):
+        import msgspecerror.parse_error as parse_error_mod
+
+        calls = []
+        real = parse_error_mod._get_error_path_marked
+
+        def counting(msg):
+            calls.append(msg)
+            return real(msg)
+
+        monkeypatch.setattr(parse_error_mod, '_get_error_path_marked', counting)
+        return calls
+
+    def test_a_failed_walk_does_not_read_the_message(self, monkeypatch):
+        """The text rule decides, so a walk that gives up has nothing to parse."""
+        calls = self._count_parses(monkeypatch)
+        error = ErrorInfo(
+            msg='Expected `int`, got `str` - at `$[...]`',
+            type=ErrorType.TYPE_MISMATCH, loc=('...',))
+
+        # The data is a list, not a mapping, so the walk gives up at the first
+        # segment and the detail keeps the placeholder it could not resolve
+        detail = resolve_error(error, ['x'], Dict[str, int])
+
+        assert detail.loc == ('...',)
+        assert error.msg not in calls
+
+    def test_a_resolved_walk_does_not_read_the_message(self, monkeypatch):
+        """A caller's own location is marked from its text, not from the msg."""
+        calls = self._count_parses(monkeypatch)
+        error = ErrorInfo(
+            msg='Expected `int`, got `str` - at `$[...]`',
+            type=ErrorType.TYPE_MISMATCH, loc=('...',))
+
+        detail = resolve_error(error, {'k': 'x'}, Dict[str, int])
+
+        assert detail.loc == ('k',)
+        assert detail.error_value == 'x'
+        # Only the probe of the failing entry parses a message, and that is its
+        # own, never the one the caller handed over
+        assert error.msg not in calls
+
+    def test_a_marked_error_is_not_tokenized_again(self, monkeypatch):
+        """An error that already carries markers is walked as it is."""
+        import msgspecerror.parse_error as parse_error_mod
+
+        error = parse_error_mod._parse_msgspec_error_marked(
+            'Expected `int`, got `str` - at `$[...]`')
+        calls = self._count_parses(monkeypatch)
+
+        detail = resolve_error(error, {'k': 'x'}, Dict[str, int])
+
+        assert detail.loc == ('k',)
+        assert error.msg not in calls
+
+    def test_no_marker_is_written_for_a_field_named_like_one(self):
+        """A missing field named `...` keeps its name through the walk."""
+        error = ErrorInfo(
+            msg='Object missing required field `...`',
+            type=ErrorType.MISSING_FIELD, loc=('...',))
+
+        detail = resolve_error(error, {}, Dict[str, int])
+
+        # The name is a name: the walk keeps it, and the entry it could not
+        # collect carries no value
+        assert detail.loc == ('...',)
+        assert detail.loc_resolved is True
+        assert detail.error_value is UNSET
+
+
 class TestResolveNestedDictKey:
     """`...key` can follow a `...`, the key is always the last segment."""
 

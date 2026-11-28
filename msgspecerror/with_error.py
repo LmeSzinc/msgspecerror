@@ -22,9 +22,11 @@ from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 from .const import DECODE_ERRORS, MSG_RAW_FROM_MEMORY, T_NODEFAULT, ErrorType, T_json_data, T_msgpack_data
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
-    ErrorInfo, ErrorInfoDetail, _error_names_field, _has_placeholder, parse_msgspec_error)
+    ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
+    _MISSING_FIELD, _UNKNOWN_FIELD, parse_msgspec_error)
 from .parse_model import get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
+from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 from .locate import (
     _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence, _validate_entry
@@ -59,12 +61,12 @@ def _missing_value(loc, index, keys, error_type=None):
     gets a complete location. A remaining placeholder can not be resolved.
 
     Args:
-        loc (tuple): Full error location
+        loc (tuple): Full error location, a dict placeholder is a marker
         index (int): Index of the segment that could not be walked
         keys (list): Segments resolved so far
-        error_type (ErrorType): Type of the error, which tells whether a
-            `...` / `...key` segment is a placeholder or a field name. Defaults
-            to None, read as "no such name"
+        error_type (ErrorType): Error type, used only to tell whether the message
+            accounts for a path that stops short. Defaults to None, read as "no
+            such name"
 
     Returns:
         tuple[list, Any, bool] | NODEFAULT: (keys, `_NO_VALUE`, resolved) when
@@ -76,77 +78,159 @@ def _missing_value(loc, index, keys, error_type=None):
             read, so a path that stops short did not reach it.
     """
     tail = loc[index:]
-    last_offset = len(tail) - 1
-    for offset, part in enumerate(tail):
-        if part not in ('...', '...key'):
-            continue
-        # A field can be called `...`: a name is not a placeholder
-        if not (offset == last_offset and _error_names_field(error_type)):
-            return NODEFAULT
-    # A tail that is not made of positions and names is no location either:
-    # handing it back would describe a path that never existed
     for part in tail:
+        # A placeholder the walk could not resolve is no location either: the
+        # caller would read the marker as a key. A tail that is not made of
+        # positions and names is no location either: handing it back would
+        # describe a path that never existed
+        if part is _DICT_VALUE or part is _DICT_KEY:
+            return NODEFAULT
         part_type = type(part)
         if part_type is not int and part_type is not str:
             return NODEFAULT
-    names_the_field = error_type is ErrorType.MISSING_FIELD or error_type is ErrorType.UNKNOWN_FIELD
+    names_the_field = error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD
     return keys + list(tail), _NO_VALUE, names_the_field
 
 
-def _unresolved_detail(error):
+def _load_loc(loc, error_type):
+    """
+    Turn a location a caller built by hand into one the walk can read.
+
+    `resolve_error()` is the only entry that takes an `ErrorInfo` this package
+    did not build, so a caller's location is the only one whose text has to be
+    read: a list is the same path as a tuple, a value that is not a tuple of
+    positions, names and placeholders is no path at all, and a segment spelled
+    `...` / `...key` is msgspec's placeholder.
+
+    The text can not tell a placeholder from a field named `...`, so the error
+    type decides for the one case msgspec makes unambiguous: a missing field and
+    an unknown field are reported by naming the field, and the trailing segment
+    of such a message is that name whatever it spells. A marker found on the way
+    answers it better than any text can: a marker is only ever written by the
+    parse layer, which converts every placeholder, so the text around it is a
+    name and the location is handed back as it is.
+
+    A location the parse layer wrote already holds the markers and never reaches
+    this, which is why `...` inside one is a field that is named `...`.
+
+    Every segment is judged in one pass, so a location without a placeholder
+    costs one loop over itself.
+
+    Args:
+        loc (Any): The location to read
+        error_type (ErrorType): Type of the error the location belongs to
+
+    Returns:
+        tuple | None: The location with its placeholders marked, or None when the
+            value can not be delivered as a path
+    """
+    if type(loc) is list:
+        loc = tuple(loc)
+    elif type(loc) is not tuple:
+        # A `str` would be read character by character, a scalar is no path
+        return None
+    # A missing field and an unknown field are reported by naming the field, so
+    # the trailing segment of such a message is that name, whatever it spells
+    names_the_field = error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD
+    last = len(loc) - 1
+    has_marker = False
+    marked = None
+    for index, part in enumerate(loc):
+        if part is _DICT_VALUE or part is _DICT_KEY:
+            # A marker says the parse layer wrote the location, and that layer
+            # converts every placeholder: the text here is a name, not a
+            # placeholder, so nothing in this location is converted
+            has_marker = True
+            continue
+        part_type = type(part)
+        # `part_type is int` is False for bool, which is not an index
+        if part_type is not str:
+            if part_type is int:
+                continue
+            return None
+        if has_marker:
+            continue
+        if part == '...':
+            replacement = _DICT_VALUE
+        elif part == '...key':
+            replacement = _DICT_KEY
+        else:
+            continue
+        if index == last and names_the_field:
+            # The trailing segment of such a message is the name itself
+            continue
+        if marked is None:
+            marked = list(loc)
+        marked[index] = replacement
+    if has_marker or marked is None:
+        return loc
+    return tuple(marked)
+
+
+def _copy_with_loc(error, loc):
+    """
+    Copy an error, reporting `loc` instead of the location it carries.
+
+    The kind is kept: a detail promises `error_value` and the two flags, and
+    dropping them would turn "a walk already established this" into "nobody
+    knows". A plain error copies its three fields. The caller's own object is
+    never rewritten, so it can be handed to another call with its location.
+
+    Args:
+        error (ErrorInfo): The error to copy
+        loc (tuple): The location the copy reports
+
+    Returns:
+        ErrorInfo: A copy of `error` of the same kind, reporting `loc`
+    """
+    if isinstance(error, ErrorInfoDetail):
+        return ErrorInfoDetail(
+            msg=error.msg, type=error.type, loc=loc, ctx=error.ctx,
+            error_value=error.error_value, loc_resolved=error.loc_resolved,
+            error_value_resolved=error.error_value_resolved)
+    return ErrorInfo(msg=error.msg, type=error.type, loc=loc, ctx=error.ctx)
+
+
+def _unresolved_detail(error, loc):
     """
     Build the detail of an error whose location was not walked.
 
     Only the failure path calls this, so a call that validates pays nothing for
-    it. `ErrorInfoDetail` promises a tuple of int / str segments, and a
-    hand-built `ErrorInfo` or a bug in msgspec / in our path parser can hold
-    anything: a location that can not be delivered as one is dropped to `()`,
-    the only location that can be handed back without inventing a path. The
-    text of the original location stays readable in `msg`.
+    it. The location is taken as it comes: a walker hands over the segments it
+    resolved, and the entry that accepts a caller's error hands over `()` when
+    the value it got was no path at all. Neither shape is checked here, the
+    caller already answered for it.
+
+    The detail is a delivered value, so its location is rendered here: the
+    markers of the parse layer are internal and never leave the package.
 
     Args:
-        error (ErrorInfo): The parsed error, its `loc` is handed back
+        error (ErrorInfo): The parsed error, its `msg` / `type` / `ctx` are copied
+        loc (tuple): The location the walk could not finish. A segment may be the
+            marker the walk did not consume, and an empty tuple says there is no
+            path at all
 
     Returns:
         ErrorInfoDetail: The location as it can be handed back, and
-            `error_value` unset. `loc` is `()` when it is not a usable path. A
-            detail that already carries `loc_resolved` keeps the answer of the
-            walk that produced it. An error that was never walked is concrete
-            only as far as its text can tell: for a missing or unknown field the
-            trailing name is literal, while everything before it may still hold
-            a placeholder.
+            `error_value` unset. An `ErrorInfoDetail` that was handed in keeps its
+            own `loc_resolved`, because that flag belongs to the walk that
+            produced it and this one could not confirm or deny it. Any other
+            error is concrete when its location holds no placeholder, which is
+            exactly the question "was anything left unresolved" and not a guess
+            from the text.
     """
-    loc = error.loc
-    loc_type = type(loc)
-    if loc_type is list:
-        # A list is the same path, but the detail promises a tuple
-        loc = tuple(loc)
-        loc_type = tuple
-    if loc_type is not tuple:
-        # A `str` would be read character by character, a scalar is no path
-        loc = ()
-    else:
-        for part in loc:
-            part_type = type(part)
-            # `part_type is int` is False for bool, which is not an index
-            if part_type is not int and part_type is not str:
-                loc = ()
-                break
-    # The flag is never re-derived from the text of the location: a dict key can
-    # be the string `...` itself, so placeholder text alone does not say whether
-    # a placeholder was left behind. A detail that has been walked already knows,
-    # and that answer stands even when this walk could not confirm it.
+    rendered = _render_loc(loc)
     if isinstance(error, ErrorInfoDetail):
+        # The flag belongs to the walk that produced this detail
         loc_resolved = error.loc_resolved
-    elif loc and error.type in (ErrorType.MISSING_FIELD, ErrorType.UNKNOWN_FIELD):
-        # The message names the field itself, and msgspec never spells a dict
-        # key out, so the last segment is a literal name. Only the path before
-        # it can still hold a placeholder.
-        loc_resolved = not _has_placeholder(loc[:-1])
     else:
-        loc_resolved = not _has_placeholder(loc)
+        # Whether anything is left unresolved is exactly whether a marker is
+        # left. That is not a guess from the text, a dict key can be the string
+        # `...` itself, and `_render_loc()` hands the same tuple back only when
+        # it holds no marker at all.
+        loc_resolved = rendered is loc
     return ErrorInfoDetail(
-        msg=error.msg, type=error.type, loc=loc, ctx=error.ctx,
+        msg=error.msg, type=error.type, loc=rendered, ctx=error.ctx,
         loc_resolved=loc_resolved)
 
 
@@ -155,14 +239,14 @@ def _resolve_loc(loc, data, model, options, error_type=None):
     Resolve the placeholders of an error location against the raw data.
 
     Args:
-        loc (tuple): Error location, may contain `...` / `...key`
+        loc (tuple): Error location, a dict placeholder is a marker
         data (Any): Raw data that failed validation
         model: Type that was being converted into
         options (dict): Extra keyword arguments for `convert`, the same ones the
             call that failed used
-        error_type (ErrorType): Type of the error, which tells whether the last
-            segment is a placeholder or a field name. Defaults to None, read as
-            "no such name": every `...` is then a placeholder
+        error_type (ErrorType): Error type, used only to tell whether a path that
+            stops short is one the message accounts for. Defaults to None, read
+            as "no such name"
 
     Returns:
         tuple[list, Any, bool] | NODEFAULT: (keys, value, resolved) with every
@@ -192,7 +276,7 @@ def _resolve_loc(loc, data, model, options, error_type=None):
             model_kind = None
 
         # 1. A dict value, msgspec reports it as `...`
-        if part == '...' and not (is_last and _error_names_field(error_type)):
+        if part is _DICT_VALUE:
             if not _is_mapping(obj) or not args or len(args) < 2:
                 # A placeholder needs a dict model with a key and a value type
                 return NODEFAULT
@@ -207,7 +291,7 @@ def _resolve_loc(loc, data, model, options, error_type=None):
             continue
 
         # 2. A dict key, msgspec reports it as `...key`, always the last segment
-        if part == '...key' and not (is_last and _error_names_field(error_type)):
+        if part is _DICT_KEY:
             if not is_last or not _is_mapping(obj) or not args:
                 return NODEFAULT
             key = _find_failing_dict_key(obj, args[0], options)
@@ -377,10 +461,29 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             # ABC
     """
     if isinstance(error, ErrorInfoDetail) and error.loc_resolved and error.error_value_resolved:
-        # Fully resolved, walking again can not add anything
-        return error
-    if not isinstance(error, ErrorInfo):
-        error = parse_msgspec_error(error)
+        # Fully resolved, walking again can not add anything. It is still a
+        # value that leaves the package, so a caller-built detail is rendered
+        # like one of ours; ours hold no marker and come back as they are.
+        return _render_error(error)
+    if isinstance(error, ErrorInfo):
+        # The error is the caller's: an internal caller passes what the parse
+        # layer returned, a caller of this function may have built it by hand.
+        # Everything the walk needs is settled here, once, so the error it walks
+        # always holds a tuple location with the placeholders marked. This is the
+        # only entry that accepts an `ErrorInfo` it did not build itself.
+        loc = _load_loc(error.loc, error.type)
+        if loc is None:
+            # No path to walk, and none to hand back either
+            return _unresolved_detail(error, ())
+        if loc is not error.loc:
+            # The caller's error is never rewritten, and the walk reports from
+            # the error it is given
+            error = _copy_with_loc(error, loc)
+    else:
+        # Anything that is not an error is text from msgspec, and the parse
+        # layer hands back a location that is a tuple and already marked, so
+        # nothing has to be settled for it
+        error = _parse_msgspec_error_marked(error)
 
     _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     return _resolve_error_with(error, data, model, options)
@@ -390,8 +493,13 @@ def _resolve_error_with(error, data, model, options):
     """
     Walk a location against a model whose rules are already resolved.
 
+    Only the internal callers use this, and they settle the location before the
+    call: `error.loc` is a tuple that already holds the markers of the parse
+    layer. `resolve_error()` is the entry that normalizes a caller's error, so
+    nothing here checks the location again.
+
     Args:
-        error (ErrorInfo): The parsed error, its `loc` is walked
+        error (ErrorInfo): The parsed error, its `loc` is a marked tuple
         data (Any): The data that was being validated
         model (Any): The target type, a decoder is already resolved to `.type`
         options (dict): Options of the equivalent `msgspec.convert` call
@@ -400,17 +508,6 @@ def _resolve_error_with(error, data, model, options):
         ErrorInfoDetail: The same result `resolve_error()` reports
     """
     loc = error.loc
-    loc_type = type(loc)
-    if loc_type is list:
-        loc = tuple(loc)
-        loc_type = tuple
-    if loc_type is not tuple:
-        # A location is a tuple of segments. Anything else (a str, a dict, a
-        # scalar) would be read as characters or items and walked as a path
-        # that never existed, so it is rejected before the walkers see it.
-        # One type check, and only on the path that has already failed.
-        return _unresolved_detail(error)
-
     # No blanket handler here: a loc that does not match the data / model is
     # answered with NODEFAULT at every step of the walk, and anything else that
     # escapes is a bug of ours. Swallowing it would hide that bug from the
@@ -418,7 +515,9 @@ def _resolve_error_with(error, data, model, options):
     resolved = _resolve_loc(loc, data, model, options, error_type=error.type)
 
     if resolved is NODEFAULT:
-        return _unresolved_detail(error)
+        # The location is already marked, the failure path does not derive it
+        # from the message again
+        return _unresolved_detail(error, loc)
 
     keys, value, loc_resolved = resolved
     # `_NO_VALUE` is the walk's own "reached the entry, nothing to collect".
@@ -657,7 +756,7 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
-        error = parse_msgspec_error(e)
+        error = _parse_msgspec_error_marked(e)
 
     # Only `convert` reports here, and it rejects an already decoded object at a
     # `msgspec.Raw` field, so a raw-shaped error is that artifact and not a data
@@ -665,6 +764,7 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
     # hides, so the value is validated again with a placeholder raw pinned at
     # the reported location.
     if error.ctx.may_raw_rejection:
+        # The location is the one of the error that call reports, not the first
         error = _validate_entry(data, model, options)
     if error is None or error is NODEFAULT:
         # Only a raw field complains: every value is the one the caller passed,
@@ -739,7 +839,7 @@ def load_json_with_error_detail(data, model_or_decoder):
             return decode_json(data, type=model), NODEFAULT
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
-        error = parse_msgspec_error(e)
+        error = _parse_msgspec_error_marked(e)
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain
@@ -767,7 +867,7 @@ def load_json_with_error_detail(data, model_or_decoder):
         raw = NODEFAULT
     if raw is NODEFAULT:
         # No raw data to walk, the location keeps msgspec's placeholders
-        return NODEFAULT, _unresolved_detail(error)
+        return NODEFAULT, _unresolved_detail(error, error.loc)
     detail = _resolve_error_with(error, raw, model, options)
     if repaired and _contains_replacement(detail.error_value):
         # The located value holds a character the repair wrote, it is not the
@@ -894,7 +994,7 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
             return decode_msgpack(data, type=model), NODEFAULT
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
-        error = parse_msgspec_error(e)
+        error = _parse_msgspec_error_marked(e)
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain
@@ -922,7 +1022,7 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
         raw = NODEFAULT
     if raw is NODEFAULT:
         # No raw data to walk, the location keeps msgspec's placeholders
-        return NODEFAULT, _unresolved_detail(error)
+        return NODEFAULT, _unresolved_detail(error, error.loc)
     detail = _resolve_error_with(error, raw, model, options)
     if repaired and _contains_replacement(detail.error_value):
         # The located value holds a character the repair wrote, it is not the

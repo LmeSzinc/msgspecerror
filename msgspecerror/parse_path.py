@@ -18,7 +18,59 @@ class _DictValueMarker:
         return 'DICT_VALUE'
 
 
+class _DictKeyMarker:
+    """
+    Path component standing for the `...key` dict key placeholder.
+
+    msgspec names a rejected key in the message body, so the parser appends the
+    placeholder itself. A field can be called `...key` as well, and that name is
+    a plain segment: only this marker is the placeholder.
+    """
+    __slots__ = ()
+
+    def __repr__(self):
+        return 'DICT_KEY'
+
+
 _DICT_VALUE = _DictValueMarker()
+_DICT_KEY = _DictKeyMarker()
+
+
+def _render_loc(loc):
+    """
+    Render a marked location as the segments a public `loc` holds.
+
+    A marker is turned back into the text msgspec wrote, so the result is made of
+    `int` / `str` only and can be JSON encoded. Rendering is the only place the
+    text comes back: the walkers decide on the marker itself, which is what tells
+    a placeholder from a field that is called `...` or `...key`.
+
+    Every caller holds a location of its own, so the shape of `loc` is not
+    checked: the parse layer always produces a tuple, and so does every walker
+    that rewrites one.
+
+    Args:
+        loc (tuple): Location of `int` / `str` / marker segments
+
+    Returns:
+        tuple[int | str]: `loc` itself when it holds no marker, a rendered copy
+            otherwise. The identity answers "does it hold a marker" as well, so
+            a caller that needs both does not scan the location twice.
+    """
+    for part in loc:
+        if part is _DICT_VALUE or part is _DICT_KEY:
+            break
+    else:
+        # The common case is a location without a marker: it is already the
+        # answer, and returning it as it is skips building a second tuple on
+        # every error that has no dict entry in its path
+        return loc
+    return tuple(
+        '...' if part is _DICT_VALUE else
+        '...key' if part is _DICT_KEY else
+        part
+        for part in loc
+    )
 
 
 def _path_split_key(path):
@@ -113,13 +165,13 @@ def _path_split(path):
             [...].RepairThreshold[0].value
 
     Yields:
-        str | int:
+        int | str | _DictValueMarker:
     """
     for field_index_key in _path_split_key(path):
         if field_index_key is _DICT_VALUE:
-            # Only the marker is a placeholder. The text `...` is a name: it is
-            # three empty field names when split, never a dict value.
-            yield '...'
+            # The marker is the placeholder, and it stays one: a caller that
+            # needs the text renders it, a caller that walks decides on it
+            yield _DICT_VALUE
             continue
         for field_index in _path_split_index(field_index_key):
             if type(field_index) is int:
@@ -135,6 +187,28 @@ def get_error_path(error):
 
     Returns:
         tuple[Union[int, str], ...]:
+    """
+    return _render_loc(_get_error_path_marked(error))
+
+
+def _get_error_path_marked(error):
+    """
+    Parse the path of an error message, keeping the placeholders apart.
+
+    The segments are the same `_path_split()` produces, except that a dict value
+    and a dict key placeholder are the markers instead of the text `...` / 
+    `...key`. A field that is named `...` or `...key` is written into the message
+    body by msgspec, so it comes back as a plain segment and can not be confused
+    with a placeholder by a walker again.
+
+    The markers are internal: `get_error_path()` renders them back to text for a
+    caller, and so does the `loc` of an `ErrorInfo` the package hands out.
+
+    Args:
+        error (str): The message
+
+    Returns:
+        tuple[int | str | object]: Location, placeholders as markers
     """
     # Object contains unknown field `RepairThresho` ld1` - at `$.opsi`
     # Object missing required field `id`
@@ -192,7 +266,7 @@ def get_error_path(error):
         return tuple(path)
     elif is_dict_key:
         path = list(_path_split(error))
-        path.append('...key')
+        path.append(_DICT_KEY)
         return tuple(path)
     else:
         return tuple(_path_split(error))

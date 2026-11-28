@@ -12,6 +12,7 @@ import pytest
 from msgspecerror.const import MSGSPEC_0_22_PLUS, ErrorType, _parse_msgspec_version
 from msgspecerror.parse_ctx import ErrorCtx
 from msgspecerror.parse_error import ErrorInfo, get_error_type, parse_msgspec_error
+from msgspecerror.parse_path import _DICT_KEY, _DICT_VALUE
 
 # ------------------------------------------------------------------
 # Helper
@@ -229,7 +230,20 @@ class TestRawRejectionGate:
         msg = f'Expected `{self.RAW}`, got `str` - at `key` in `$.map`'
 
         assert get_error_type(msg, ('map', 'value')).ctx.may_raw_rejection is True
-        assert get_error_type(msg, ('map', '...key')).ctx.may_raw_rejection is False
+        assert get_error_type(msg, ('map', _DICT_KEY)).ctx.may_raw_rejection is False
+
+    def test_a_field_named_like_the_key_placeholder_is_not_a_key(self):
+        """A location holds markers, so `...key` in it is a name msgspec wrote."""
+        msg = f'Expected `{self.RAW}`, got `str` - at `$.map[...key]`'
+
+        assert get_error_type(msg, ('map', '...key')).ctx.may_raw_rejection is True
+
+    def test_a_field_named_like_the_value_placeholder_is_not_a_dict_entry(self):
+        """Only the marker says the entry was reported without its key."""
+        msg = f'Expected `{self.RAW}`, got `str` - at `$.map[...]`'
+
+        assert get_error_type(msg, ('map', '...')).ctx.may_raw_rejection is True
+        assert get_error_type(msg, ('map', _DICT_VALUE)).ctx.may_raw_rejection is True
 
     def test_a_missing_location_is_parsed_for_a_type_mismatch(self):
         """The default path still decides exactly, and keeps `loc` empty."""

@@ -28,13 +28,18 @@ import msgspecerror.with_error as we
 from msgspecerror import convert_with_default, convert_with_error_detail, resolve_error
 from msgspecerror.const import MSGSPEC_0_19_PLUS, ErrorType
 from msgspecerror.parse_error import ErrorInfo
+from msgspecerror.parse_path import _DICT_KEY, _DICT_VALUE, _get_error_path_marked
 from msgspecerror.locate import _pin_raw, _validate_by_decode, _validate_entry
 from msgspecerror.repair import _handle_obj_repair, _repair_once, load_json_with_default, load_msgpack_with_default
 
 
 def corrupt_loc(real_parse, loc):
     """
-    A `parse_msgspec_error` that reports `loc` whatever msgspec said.
+    A `_parse_msgspec_error_marked` that reports `loc` whatever msgspec said.
+
+    Only the location is corrupted: the type and the context stay the ones the
+    real parser derived from the message, so the error is the one msgspec would
+    have produced with a different path.
 
     Args:
         real_parse (callable): The parser being wrapped
@@ -292,23 +297,25 @@ class TestHandleObjRepairMalformedLoc:
 
 
 class TestPlaceholderModelMismatch:
-    """`...` / `...key` require a parameterized dict model.
+    """A dict placeholder requires a parameterized dict model.
 
-    These combinations used to raise ``TypeError`` (``model_args`` is None,
-    ``Ellipsis``, or the ``Tuple[()]`` args artifact); they must fail softly.
+    The error comes from the parse layer, so a placeholder is the marker rather
+    than the text `...` / `...key`. These combinations used to raise ``TypeError``
+    (``model_args`` is None, ``Ellipsis``, or the ``Tuple[()]`` args artifact);
+    they must fail softly.
     """
 
     @pytest.mark.parametrize('model,loc', [
-        (Repairable, ('...',)),
-        (Repairable, ('...key',)),
-        (dict, ('...',)),
-        (dict, ('...key',)),
-        (int, ('...',)),
-        (str, ('...key',)),
-        (list, ('...',)),
-        (Tuple[int, ...], ('...',)),
-        (Tuple[()], ('...',)),
-        (Tuple[()], ('...key',)),
+        (Repairable, (_DICT_VALUE,)),
+        (Repairable, (_DICT_KEY,)),
+        (dict, (_DICT_VALUE,)),
+        (dict, (_DICT_KEY,)),
+        (int, (_DICT_VALUE,)),
+        (str, (_DICT_KEY,)),
+        (list, (_DICT_VALUE,)),
+        (Tuple[int, ...], (_DICT_VALUE,)),
+        (Tuple[()], (_DICT_VALUE,)),
+        (Tuple[()], (_DICT_KEY,)),
     ])
     def test_placeholder_on_non_dict_model_fails_softly(self, model, loc):
         """The unrepairable triple gives up with NODEFAULT instead of raising."""
@@ -320,14 +327,18 @@ class TestPlaceholderModelMismatch:
         assert isinstance(result_error, ErrorInfo)
 
     def test_placeholder_nested_in_dict_entry_pops_the_entry(self):
-        """A `...` that can't be walked pops the failing dict entry and keeps the valid sibling."""
+        """A placeholder that can't be walked pops the failing entry, keeps the valid sibling."""
         data = {'d': {'ok': [1, 2], 'bad': {'q': 1}}}
-        error = ErrorInfo(msg='fake', type=ErrorType.TYPE_MISMATCH, loc=('d', '...', '...'))
+        error = ErrorInfo(
+            msg='fake', type=ErrorType.TYPE_MISMATCH, loc=('d', _DICT_VALUE, _DICT_VALUE))
 
         result_obj, result_error = _repair_once(copy.deepcopy(data), DictOfTuple, error)
 
         assert result_obj == {'d': {'ok': [1, 2]}}
-        assert result_error.loc == ('d', 'bad', '...')
+        # The walk named the failing entry and left the placeholder it never
+        # reached. `_repair_once()` is internal, the marker is rendered when the
+        # error is handed to a caller.
+        assert result_error.loc == ('d', 'bad', _DICT_VALUE)
 
         result, errors = _handle_obj_repair(
             copy.deepcopy(data), DictOfTuple,
@@ -481,9 +492,34 @@ class TestUnusableLocation:
         assert detail.loc == ()
         assert detail.error_value is UNSET
 
+    def test_a_marker_means_the_text_is_a_name(self):
+        """A marker is only written by the parse layer, which converts every
+        placeholder: the `...` next to one is a field that is named `...`."""
+        error = ErrorInfo(msg='fake', type=ErrorType.TYPE_MISMATCH,
+                          loc=('...', _DICT_VALUE))
+
+        detail = resolve_error(error, {'k': {'x': 1}}, Dict[str, Dict[str, int]])
+
+        # Rendered for the caller, the name stays a name and the marker stays a
+        # placeholder no walk could resolve
+        assert detail.loc == ('...', '...')
+        assert detail.error_value_resolved is False
+
 
 class TestUnusableLocationOnDetailFamily:
-    """The three detail entry points survive a corrupted parser."""
+    """The three detail entry points read the parse layer's location as it is.
+
+    Each of them takes its error straight from `_parse_msgspec_error_marked()`,
+    which builds the location by splitting text, so every segment is a position
+    or a name and the placeholders are the markers the walk expects.
+    `resolve_error()` is the one entry that normalizes a location a caller built
+    by hand (see `TestUnusableLocation`).
+
+    A corrupted parser is the only source of a segment the walk can not use, and
+    it is handed back as the parser reported it instead of being read again: the
+    entries do not validate what the parse layer promised. What they must not do
+    is raise.
+    """
 
     ENTRY_POINTS = [
         ('convert', lambda: we.convert_with_error_detail({'a': 'bad'}, Repairable)),
@@ -492,22 +528,35 @@ class TestUnusableLocationOnDetailFamily:
             msgspec.msgpack.encode({'a': 'bad'}), Repairable)),
     ]
 
-    @pytest.mark.parametrize('name,loc', UNUSABLE_LOCS)
+    @pytest.mark.parametrize('name,loc', BAD_SEGMENT_LOCS)
     @pytest.mark.parametrize('entry,call', ENTRY_POINTS, ids=[name for name, _ in ENTRY_POINTS])
-    def test_does_not_raise_and_delivers_a_usable_location(self, monkeypatch, entry, call, name, loc):
-        monkeypatch.setattr(we, 'parse_msgspec_error', corrupt_loc(we.parse_msgspec_error, loc))
+    def test_the_location_is_the_one_the_parser_reported(self, monkeypatch, entry, call, name, loc):
+        monkeypatch.setattr(
+            we, '_parse_msgspec_error_marked',
+            corrupt_loc(we._parse_msgspec_error_marked, loc))
 
         obj, detail = call()
 
         assert obj is NODEFAULT
-        assert detail.loc == ()
-        assert detail.loc_resolved is True
+        assert detail.loc == loc
         assert detail.error_value_resolved is False
-        msgspec.json.encode(detail)
 
 
-class TestUnusableLocationOnRepairFamily:
-    """The three repair entry points survive a corrupted parser."""
+class TestTheRepairFamilyReadsTheParsedLocation:
+    """The repair entry points walk the location the parse layer wrote.
+
+    The parse layer is the only place a location is built, and it always answers
+    with a tuple of positions, names and placeholder markers, so the repair walks
+    the location as it is instead of checking its shape. A location a corrupt
+    parser reports is treated like any other: a segment the walk can not name
+    makes the round fall back to the root default instead of inventing a path,
+    and when no root default can be built the call answers NODEFAULT.
+
+    A location that is not a tuple at all is not answered for here, because the
+    parse layer can not produce one. `resolve_error()` is the one entry that
+    accepts a location a caller built by hand, and the one place that judges one
+    (see `TestUnusableLocation`).
+    """
 
     ENTRY_POINTS = [
         ('convert', lambda: repair_mod.convert_with_default({'a': 'bad'}, Repairable)),
@@ -516,69 +565,36 @@ class TestUnusableLocationOnRepairFamily:
             msgspec.msgpack.encode({'a': 'bad'}), Repairable)),
     ]
 
-    @pytest.mark.parametrize('name,loc', UNUSABLE_LOCS)
+    @pytest.mark.parametrize('name,loc', BAD_SEGMENT_LOCS)
     @pytest.mark.parametrize('entry,call', ENTRY_POINTS, ids=[name for name, _ in ENTRY_POINTS])
-    def test_does_not_raise_and_reports_a_usable_location(self, monkeypatch, entry, call, name, loc):
-        monkeypatch.setattr(repair_mod, 'parse_msgspec_error', corrupt_loc(repair_mod.parse_msgspec_error, loc))
+    def test_falls_back_to_the_root_default(self, monkeypatch, entry, call, name, loc):
+        """An entry the walk can not name is not repaired, the document is."""
+        monkeypatch.setattr(
+            repair_mod, '_parse_msgspec_error_marked',
+            corrupt_loc(repair_mod._parse_msgspec_error_marked, loc))
 
         result, errors = call()
 
-        assert isinstance(result, Repairable)
-        assert errors
+        assert result == Repairable()
+        # The location is the one the parser wrote, rendered: nothing is invented
+        assert [error.loc for error in errors] == [loc]
         for error in errors:
-            assert type(error.loc) is tuple
-            for part in error.loc:
-                assert type(part) is int or type(part) is str
+            error.to_log_dict()
 
-    @pytest.mark.parametrize('name,loc', UNUSABLE_LOCS)
-    def test_a_required_model_still_falls_back(self, monkeypatch, name, loc):
-        """A root fallback that can not be built is NODEFAULT, never a raise."""
-        monkeypatch.setattr(repair_mod, 'parse_msgspec_error', corrupt_loc(repair_mod.parse_msgspec_error, loc))
+    def test_the_walk_owns_the_error_it_is_given(self):
+        """`_repair_once()` writes the key it found into the error it walked.
 
-        result, errors = load_json_with_default(b'{"a": "bad"}', Required)
-
-        assert result is NODEFAULT
-        assert isinstance(errors, list)
-
-    @pytest.mark.parametrize('name,loc', UNUSABLE_LOCS)
-    def test_a_raw_field_does_not_raise(self, monkeypatch, name, loc):
-        """The raw path indexes the location before the repair walk starts.
-
-        A location that is not a path can not name the raw field either, so the
-        document falls back; what it must not do is raise from `_pin_raw()`.
+        The engine parses a fresh error for every round, so the error is the
+        loop's own: a copy per round would only cost an allocation.
         """
-        monkeypatch.setattr(repair_mod, 'parse_msgspec_error', corrupt_loc(repair_mod.parse_msgspec_error, loc))
+        error = ErrorInfo(msg='fake', type=ErrorType.TYPE_MISMATCH, loc=('d', _DICT_VALUE))
+        data = {'d': {'ok': [1, 2], 'bad': {'q': 1}}}
 
-        result, errors = convert_with_default({'payload': {'a': 1}, 'n': 1}, RawHolder)
+        _repair_once(data, DictOfTuple, error)
 
-        assert result is NODEFAULT or isinstance(result, RawHolder)
-        for error in errors:
-            assert type(error.loc) is tuple
-            for part in error.loc:
-                assert type(part) is int or type(part) is str
-
-    @pytest.mark.parametrize('name,loc', UNUSABLE_LOCS)
-    def test_repair_once_does_not_raise(self, name, loc):
-        """The engine reads every segment as a key, so it has to judge the loc first."""
-        error = ErrorInfo(msg='fake', type=ErrorType.TYPE_MISMATCH, loc=loc)
-
-        result, result_error = _repair_once(copy.deepcopy({'a': 'bad'}), Repairable, error)
-
-        assert type(result_error.loc) is tuple
-        for part in result_error.loc:
-            assert type(part) is int or type(part) is str
-        if result is not NODEFAULT:
-            # The root fallback is the json form of the default, which the caller
-            # converts; the point is that the model accepts it
-            convert(result, Repairable)
-
-    def test_repair_once_leaves_the_input_error_alone(self):
-        """A private copy is reported, the caller's error is not rewritten."""
-        error = ErrorInfo(msg='fake', type=ErrorType.TYPE_MISMATCH, loc=123)
-
-        _repair_once({'a': 'bad'}, Repairable, error)
-
-        assert error.loc == 123
+        # The placeholder the walk resolved became the key it found, and the
+        # error the caller handed over is the one that carries it
+        assert error.loc == ('d', 'bad')
 
 
 class TestFallbackValidity:
@@ -966,9 +982,23 @@ class TestPinRaw:
 
     def test_pins_every_dict_value(self):
         data = {'a': {'x': 1}, 'b': {'y': 2}}
-        pinned = _pin_raw(data, ('...',), Dict[str, msgspec.Raw])
+        # The caller hands over a parsed location, where a placeholder is the
+        # marker rather than the text `...`
+        loc = _get_error_path_marked('Expected `int`, got `str` - at `$[...]`')
+        pinned = _pin_raw(data, loc, Dict[str, msgspec.Raw])
 
         assert all(isinstance(value, msgspec.Raw) for value in pinned.values())
+
+    def test_a_key_named_like_the_placeholder_is_pinned_by_itself(self):
+        """A real key `...` is an entry, not the placeholder."""
+        data = {'...': {'x': 1}, 'b': {'y': 2}}
+        loc = _get_error_path_marked('Object missing required field `...`')
+        pinned = _pin_raw(data, loc, Dict[str, msgspec.Raw])
+
+        # The segment is the literal name: only the entry it names is replaced,
+        # the other one is left as it is
+        assert isinstance(pinned['...'], msgspec.Raw)
+        assert pinned['b'] == {'y': 2}
 
     def test_pins_every_list_item(self):
         data = [{'a': 1}, {'b': 2}]

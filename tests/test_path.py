@@ -5,9 +5,18 @@ Covers all error message types, structural variants, index forms,
 dict-key markers, string-digit field names, unicode, edge cases,
 and integration with parse_msgspec_error.
 """
+from typing import Dict
+
+import msgspec
 import pytest
 
-from msgspecerror.parse_error import get_error_path
+from msgspecerror import load_json_with_error_detail
+from msgspecerror.const import ErrorType
+from msgspecerror.parse_error import (
+    ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
+    parse_msgspec_error)
+from msgspecerror.parse_path import (
+    _DICT_KEY, _DICT_VALUE, _render_loc, _get_error_path_marked, get_error_path)
 
 # ======================================================================
 # Core: Basic path forms across all error types
@@ -489,11 +498,11 @@ class TestSegmentTypes:
     """
     Every segment of a location is an int or a str.
 
-    The dict value marker used while splitting a path is an internal object, and
-    it must be translated before any location is built: a location is part of the
-    public surface, and an object in it would make `msgspec.json.encode(error)`
-    fail. The type check alone does not catch one, so the invariant is asserted
-    here over every path shape the parser produces.
+    The markers used while splitting a path are internal objects, and they must be
+    rendered before any location is built: a location is part of the public
+    surface, and an object in it would make `msgspec.json.encode(error)` fail.
+    The type check alone does not catch one, so the invariant is asserted here
+    over every path shape the parser produces.
     """
 
     @pytest.mark.parametrize("error_string", [
@@ -515,12 +524,139 @@ class TestSegmentTypes:
     @pytest.mark.parametrize("path", [
         'm[...].k', '[...]', '[...][...]', '...[...]', 'a.b', '', '...',
     ])
-    def test_split_has_no_marker_left(self, path):
-        """The private splitter translates its marker before yielding."""
-        from msgspecerror.parse_path import _path_split
+    def test_split_renders_to_int_or_str(self, path):
+        """The splitter keeps its marker, and rendering gives back plain segments."""
+        from msgspecerror.parse_path import _path_split, _render_loc
 
-        for part in _path_split(path):
+        for part in _render_loc(_path_split(path)):
             assert type(part) in (int, str), f'{part!r} from {path!r}'
+
+
+class TestPlaceholderMarkers:
+    """
+    A placeholder is a marker, not the text `...`.
+
+    msgspec renders a dict value as `[...]` and a rejected key as `at key in`,
+    while a field may be called `...` or `...key` and is written into the message
+    verbatim. The parser knows which is which at that moment, and marks it, so no
+    walker has to decide from the text and the error type again.
+    """
+
+    @pytest.mark.parametrize("error_string, expected", [
+        # A dict value
+        ("Expected `int`, got `str` - at `$[...]`", (_DICT_VALUE,)),
+        ("Expected `int`, got `str` - at `$.m[...]`", ('m', _DICT_VALUE)),
+        # A dict key
+        ("Expected `str`, got `int` - at `key` in `$.m`", ('m', _DICT_KEY)),
+        # A field that is named like a placeholder stays a name
+        ("Object missing required field `...`", ('...',)),
+        ("Object missing required field `...key`", ('...key',)),
+        ("Object contains unknown field `...` - at `$.m[...]`",
+         ('m', _DICT_VALUE, '...')),
+        # `$....` is four dots, which is the alias `...`, not a placeholder
+        ("Expected `int`, got `str` - at `$....`", ('', '', '', '')),
+    ])
+    def test_marked(self, error_string, expected):
+        assert _get_error_path_marked(error_string) == expected
+
+    @pytest.mark.parametrize("error_string", [
+        "Expected `int`, got `str` - at `$[...]`",
+        "Expected `str`, got `int` - at `key` in `$.m`",
+        "Object missing required field `...`",
+        "Object contains unknown field `...key` - at `$.m[...].x`",
+        "Expected `int`, got `str` - at `$....`",
+    ])
+    def test_rendering_gives_back_the_public_location(self, error_string):
+        """The public loc is the marked one rendered, not a second parse."""
+        assert _render_loc(_get_error_path_marked(error_string)) == get_error_path(error_string)
+
+    def test_a_delivered_location_holds_no_marker(self):
+        """Public output is rendered, so it encodes and compares as text."""
+        payload = msgspec.json.encode({'m': {'k': 'bad'}})
+        detail = load_json_with_error_detail(payload, Dict[str, Dict[str, int]])[1]
+
+        assert detail.loc == ('m', 'k')
+        for part in detail.loc:
+            assert type(part) in (int, str)
+        assert msgspec.json.encode(detail)
+
+    def test_the_parsed_location_keeps_its_markers(self):
+        """The parse layer hands the markers on, so no walker tokenizes again."""
+        error = _parse_msgspec_error_marked('Expected `int`, got `str` - at `$.m[...]`')
+
+        assert error.loc == ('m', _DICT_VALUE)
+        assert parse_msgspec_error('Expected `int`, got `str` - at `$.m[...]`').loc \
+            == ('m', '...')
+
+    def test_a_marker_is_handed_back_untouched(self):
+        """The marker is the answer, the message is not read a second time."""
+        error = _parse_msgspec_error_marked(
+            'Object contains unknown field `...` - at `$.m[...]`')
+
+        assert error.loc == ('m', _DICT_VALUE, '...')
+        assert _render_loc(error.loc) == ('m', '...', '...')
+
+    def test_rendering_is_idempotent(self):
+        """A rendered location holds no marker, so a second render is a no-op."""
+        error = _parse_msgspec_error_marked('Expected `int`, got `str` - at `$.m[...]`')
+        once = _render_error(error)
+
+        assert once.loc == ('m', '...')
+        assert _render_error(once) is once
+
+    def test_rendering_keeps_the_offending_value(self):
+        """A detail promises more than a location, the copy has to keep it."""
+        error = _parse_msgspec_error_marked('Expected `int`, got `str` - at `$.m[...]`')
+        detail = ErrorInfoDetail(
+            msg=error.msg, type=error.type, loc=error.loc, ctx=error.ctx,
+            error_value='bad', loc_resolved=False, error_value_resolved=True)
+
+        rendered = _render_error(detail)
+
+        assert isinstance(rendered, ErrorInfoDetail)
+        assert rendered.loc == ('m', '...')
+        assert rendered.error_value == 'bad'
+        assert rendered.loc_resolved is False
+        assert rendered.error_value_resolved is True
+
+
+# ======================================================================
+# Internal contract
+# ======================================================================
+
+
+class TestTheInternalLocationContract:
+    """The parse layer hands the walkers a location they can read as it is.
+
+    `_parse_msgspec_error_marked()` is the only producer of a location the
+    package walks on, and `resolve_error()` is the only entry that accepts one
+    from a caller, which is where `_load_loc()` judges it. Nothing below them
+    checks the shape of a location at runtime, so what the parser owes the
+    walkers is fixed here instead: a tuple of positions, names and placeholder
+    markers.
+    """
+
+    MESSAGES = [
+        ('plain field', 'Expected `int`, got `str` - at `$.user.age`'),
+        ('index', 'Expected `int`, got `str` - at `$.items[3].value`'),
+        ('dict value', 'Expected `int`, got `str` - at `$.m[...].x`'),
+        ('dict key', 'Expected `str`, got `int` - at `key` in `$.m`'),
+        ('missing field', 'Object missing required field `id`'),
+        ('missing field with path', 'Object missing required field `id` - at `$.opsi`'),
+        ('unknown field', 'Object contains unknown field `ghost` - at `$.a.b`'),
+        ('no path', 'Expected `int`, got `str`'),
+        ('placeholder as a name', 'Object missing required field `...`'),
+        ('truncated', 'Input data was truncated'),
+    ]
+
+    @pytest.mark.parametrize('name,message', MESSAGES, ids=[name for name, _ in MESSAGES])
+    def test_the_parsed_location_is_a_tuple_of_known_segments(self, name, message):
+        info = _parse_msgspec_error_marked(message)
+
+        assert type(info.loc) is tuple
+        for part in info.loc:
+            assert type(part) is int or type(part) is str \
+                or part is _DICT_VALUE or part is _DICT_KEY
 
 
 # ======================================================================

@@ -16,6 +16,7 @@ from msgspec import NODEFAULT, Struct
 
 from msgspecerror.const import ErrorType
 from msgspecerror.parse_error import ErrorInfo
+from msgspecerror.parse_path import _DICT_KEY, _DICT_VALUE
 from msgspecerror.repair import _repair_once, load_json_with_default, load_msgpack_with_default
 
 # --- Test Models ---
@@ -318,17 +319,21 @@ class TestUnionRepairMsgpack:
 
 
 class TestUnionMalformedLoc:
-    """The union resolution must also fail softly when the loc doesn't match."""
+    """The union resolution must also fail softly when the loc doesn't match.
+
+    `_repair_once()` takes an error straight from the parse layer, so a dict
+    placeholder in these cases is the marker, not the text `...`.
+    """
 
     @pytest.mark.parametrize('guess_default', [False, True], ids=['no-guess', 'guess'])
     @pytest.mark.parametrize('model,data,loc', [
         (OptionalInner, {'s': {'x': 1}}, ('s', 'ghost')),
-        (OptionalInner, {'s': {'x': 1}}, ('s', '...')),
-        (OptionalIntMap, {'d': {'1': 1}}, ('d', '...key')),
+        (OptionalInner, {'s': {'x': 1}}, ('s', _DICT_VALUE)),
+        (OptionalIntMap, {'d': {'1': 1}}, ('d', _DICT_KEY)),
         (OptionalIntList, {'items': [1]}, ('items', 'ghost')),
         (OptionalStructList, {'items': [{'x': 1}]}, ('items', 999)),
         (TaggedUnion, {'v': {'type': 'TaggedB', 'x': 1}}, ('v', 'ghost')),
-        (TaggedUnion, {'v': {'type': 'TaggedB', 'x': 1}}, ('v', '...')),
+        (TaggedUnion, {'v': {'type': 'TaggedB', 'x': 1}}, ('v', _DICT_VALUE)),
     ])
     def test_union_loc_mismatch_never_raises(self, model, data, loc, guess_default):
         """A loc that matches no member gives up instead of raising."""
