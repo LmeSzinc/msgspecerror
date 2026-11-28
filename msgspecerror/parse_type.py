@@ -17,6 +17,8 @@ from msgspec._utils import _CONCRETE_TYPES, _apply_params, _get_class_mro_and_ty
 from msgspec.inspect import _is_enum
 from typing_extensions import Literal, NotRequired, Required
 
+from .parse_position import get_tuple_position_count
+
 # Backport typing alias in msgspec._utils, so we can keep supporting py3.8
 # <-- Start of the copied code -->
 try:
@@ -365,8 +367,8 @@ def get_default(t, guess_default=False, return_obj=False):
         value = frozenset()
 
     elif origin is tuple:
-        if not args or Ellipsis in args:
-            # Bare `tuple`, a variable-length tuple or an empty `Tuple[()]`: `()` is always valid
+        if get_tuple_position_count(origin, args) is NODEFAULT:
+            # Bare `tuple` or a variable-length tuple: `()` is always valid
             value = ()
         else:
             # Fixed-length tuple: an empty tuple fails validation when items are required,

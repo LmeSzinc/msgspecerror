@@ -30,6 +30,7 @@ from msgspec.msgpack import decode as decode_msgpack, encode as encode_msgpack
 from .parse_error import parse_msgspec_error
 from .parse_model import get_field_typehint, is_arraylike
 from .parse_msgpack import AMBIGUOUS_SPAN, MISSING
+from .parse_position import get_tuple_position_count
 from .parse_type import is_struct_like, origin_args, unwrap_model, unwrap_typehint
 
 # The data types msgspec reads as an array. A tuple is accepted, `UserList`,
@@ -322,7 +323,7 @@ def _get_item_model(model_origin, model_args, index):
     if not model_args:
         # Bare `list` / `tuple` / `set` typehint without an item type
         return NODEFAULT
-    if model_origin is tuple and Ellipsis not in model_args:
+    if get_tuple_position_count(model_origin, model_args) is not NODEFAULT:
         # Fixed-length tuple, the item type is per index
         try:
             return model_args[index]

@@ -321,15 +321,16 @@ The repair logic of load_json_with_default:
 1. On field validation error, attempts to use the field's default value
 2. If the target path is a `msgspec.Struct`, attempts a default construct — succeeds if all fields have defaults
 3. On an unknown field of a struct with `forbid_unknown_fields=True`, deletes that key and keeps every other value of the row
-4. On dict value error, validates again to find the failing value, then deletes the pair (or repairs it with a guessed default when `guess_default=True`); a pair whose nested data can't be repaired is deleted too
-5. On dict key error, validates again to find the failing key, then attempts 1 & 2; removes the key if repair fails
-6. On list element error, finds the element by index, then deletes the element (or repairs it with a guessed default when `guess_default=True`); an element whose nested data can't be repaired is deleted too
-7. On `UnicodeDecodeError`, attempts manual decoding and re-validation
+4. On trailing items of a model that declares a fixed number of array positions (`array_like` struct with `forbid_unknown_fields=True`, a NamedTuple, a fixed-size tuple), deletes the items past that count and keeps the values the fields read
+5. On dict value error, validates again to find the failing value, then deletes the pair (or repairs it with a guessed default when `guess_default=True`); a pair whose nested data can't be repaired is deleted too
+6. On dict key error, validates again to find the failing key, then attempts 1 & 2; removes the key if repair fails
+7. On list element error, finds the element by index, then deletes the element (or repairs it with a guessed default when `guess_default=True`); an element whose nested data can't be repaired is deleted too
+8. On `UnicodeDecodeError`, attempts manual decoding and re-validation
    - `utf8_error=='strict'`: Treats a unicode error as a root-path error, attempts default construction of the root model. You may lose all data because of one unicode error.
    - `utf8_error=='replace'`: Replaces invalid unicode with `�` (U+FFFD), most data will be parsed successfully.
    - `utf8_error=='ignore'`: Drops invalid unicode, most data will be parsed successfully, but you may lose some characters.
    - A `str` payload is encoded to utf-8 before parsing, so a lone surrogate fails there as a `UnicodeEncodeError`; it is repaired the same way, the surrogate becomes `�` or is dropped
-8. Stops after 100 repair attempts
+9. Stops after 100 repair attempts
 
 It is recommended to set default values on every field in your model to ensure repair succeeds, so that `msgspec.NODEFAULT` is never returned.
 

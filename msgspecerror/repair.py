@@ -15,6 +15,7 @@ from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import ErrorInfo, parse_msgspec_error
 from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
+from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
 
@@ -90,6 +91,57 @@ def _pop_last_collection(last_collection_data, last_collection_key, undo=None):
     except (KeyError, IndexError):
         # the key is stale, the repair failed
         return False
+    return True
+
+
+def _trim_extra_items(value, model, error, undo=None):
+    """
+    Delete the items an array holds past the positions its model reads
+
+    An `array_like` struct with `forbid_unknown_fields=True` rejects a trailing
+    item the way an object struct rejects a key it does not declare, and a
+    NamedTuple and a fixed-size tuple reject one the same way. The limit is
+    already in the error msgspec raised: `ctx.max_length` is the count it
+    compared against. Deleting the items past it is the minimal repair, and the
+    only one that keeps the values the fields do read.
+
+    A `Meta(max_length=...)` sequence reports an array length error too, and
+    there the items past the limit are still values the model reads: dropping
+    them would be data loss, not a repair. `get_position_count()` names the
+    models that declare positions and answers NODEFAULT for everything else, so
+    the model kind decides and the error bounds are read only for their count.
+
+    Args:
+        value (Any): The data the error location points at
+        model (Any): The model that data was read into
+        error (ErrorInfo): The error that stopped the decode
+        undo (_Undo | None): The journal of the caller's object, see `_Undo`
+
+    Returns:
+        bool: True if items were deleted
+    """
+    # A plain attribute compare, and it answers for every error that is not a
+    # length one, so the model below is only read for the error that needs it
+    if error.type is not ErrorType.ARRAY_LENGTH_CONSTRAINT:
+        return False
+    max_length = error.ctx.max_length
+    if max_length is None or not _is_writable_sequence(value):
+        return False
+    positions = get_position_count(model)
+    if positions is NODEFAULT:
+        # A `Meta(max_length=...)` sequence and every other model that reads its
+        # items as values rather than by position
+        return False
+    declared, count = positions
+    # The count has to name this model's own positions. A nested array reports its
+    # own count, and a codec that drops the path (the json decoder does) makes it
+    # look like an error at this level: trimming then drops items that are not
+    # spare, e.g. a sibling field of the array that is really too long
+    if declared != max_length or len(value) <= count:
+        return False
+    if undo is not None:
+        undo.touch(value)
+    del value[count:]
     return True
 
 
@@ -260,6 +312,10 @@ def _repair_once(
 
     # handle root error
     if not error.loc:
+        # The root value may itself be an array holding more items than its model
+        # reads, e.g. an `array_like` struct with `forbid_unknown_fields`
+        if _trim_extra_items(raw_obj, model, error, undo):
+            return raw_obj, error
         value = get_default(model, guess_default=guess_default)
         return value, error
 
@@ -335,6 +391,10 @@ def _repair_once(
             loc = error.loc
             error.loc = loc[:i] + (key,) + loc[i + 1:]
             if is_last:
+                # The entry may be an array holding more items than its model
+                # reads, e.g. a dict of `array_like` structs
+                if _trim_extra_items(obj[key], child_model, error, undo):
+                    return raw_obj, error
                 # fix obj
                 if guess_default:
                     value = get_default(child_model, guess_default=True)
@@ -453,6 +513,18 @@ def _repair_once(
                 # default keeps the shape, and without one the object that holds
                 # it is dropped.
                 if is_last:
+                    # The field at this position may itself hold an array with more
+                    # items than its own model reads
+                    if error.type is ErrorType.ARRAY_LENGTH_CONSTRAINT:
+                        item_model = _get_index_model(
+                            model_origin, model_args, part, known_struct_type=model_kind)
+                        try:
+                            current = obj[part]
+                        except IndexError:
+                            # this should happen, unless raw_obj and error.loc don't match
+                            current = NODEFAULT
+                        if _trim_extra_items(current, item_model, error, undo):
+                            return raw_obj, error
                     try:
                         value = get_field_default(
                             model, part, validate=True, guess_default=guess_default, known_struct_type=model_kind)
@@ -494,6 +566,15 @@ def _repair_once(
                 continue
             item_model = _get_item_model(model_origin, model_args, part)
             if is_last:
+                # The item may itself be an array holding more items than its
+                # model reads, e.g. a list of `array_like` structs
+                try:
+                    current = obj[part]
+                except IndexError:
+                    # this should happen, unless raw_obj and error.loc don't match
+                    current = NODEFAULT
+                if _trim_extra_items(current, item_model, error, undo):
+                    return raw_obj, error
                 # fix obj
                 if guess_default and item_model is not NODEFAULT:
                     value = get_default(item_model, guess_default=True)
@@ -564,11 +645,24 @@ def _repair_once(
                         # data don't match
                         return NODEFAULT, error
                     return raw_obj, error
+                # The field typehint answers every question below, so it is looked
+                # up once: it names the model of an array holding more items than
+                # it reads, whether the declared default is accepted as an
+                # explicit value, and what to guess when there is no default
+                try:
+                    child_model = get_field_typehint(model, part, known_struct_type=model_kind)
+                except AttributeError:
+                    # this shouldn't happen, unless raw_obj and error.loc don't match
+                    if not _pop_last_collection(last_collection_data, last_collection_key, undo):
+                        return NODEFAULT, error
+                    return raw_obj, error
+                # The field may hold an array with more items than its model reads
+                if _trim_extra_items(obj.get(part, NODEFAULT), child_model, error, undo):
+                    return raw_obj, error
                 # fix obj
                 # try field default first. The value is validated here instead of
                 # calling `get_field_default(..., validate=True)`, the raw default is
-                # needed anyway to tell an unusable default from no default at all,
-                # so the field is looked up only once.
+                # needed anyway to tell an unusable default from no default at all.
                 try:
                     value = get_field_default(model, part, known_struct_type=model_kind)
                 except AttributeError:
@@ -581,8 +675,7 @@ def _repair_once(
                     # msgspec rejects as an explicit value must not be written into
                     # the input. The entry is deleted instead, msgspec applies the
                     # default itself when the field is absent.
-                    if default_is_accepted(
-                            get_field_typehint(model, part, known_struct_type=model_kind), value):
+                    if default_is_accepted(child_model, value):
                         if undo is not None:
                             undo.touch(obj)
                         obj[part] = value
@@ -598,7 +691,6 @@ def _repair_once(
                         return raw_obj, error
                     return raw_obj, error
                 # if field doesn't have a default, try to get from type
-                child_model = get_field_typehint(model, part, known_struct_type=model_kind)
                 # get_default returns NODEFAULT instead of a value that
                 # doesn't pass validation, a useless guessed value included
                 value = get_default(child_model, guess_default=guess_default)
