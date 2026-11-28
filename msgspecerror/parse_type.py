@@ -584,7 +584,10 @@ def field_typehint(model, field_name, stop_at, unwrap=True):
             # convert forward ref, module globals and the class body are the
             # namespaces the decoder resolves the annotation against
             cls_locals = dict(vars(cls))
-            cls_globals = getattr(sys.modules.get(cls.__module__, None), '__dict__', {})
+            module = sys.modules.get(cls.__module__, None)
+            # A module that is not in `sys.modules` leaves no namespace to
+            # resolve the forward refs against
+            cls_globals = {} if module is None else module.__dict__
             if type(anno) is str:
                 anno = _forward_ref(anno)
             anno = _eval_type(anno, cls_globals, cls_locals)

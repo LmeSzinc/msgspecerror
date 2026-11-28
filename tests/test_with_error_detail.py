@@ -1103,3 +1103,122 @@ class TestRealisticModel:
         snapshot = copy.deepcopy(data)
         assert_failed(convert_with_error_detail(data, TasksDefinition))
         assert data == snapshot
+
+
+# --- A payload key that forges the location of an unknown field ---
+
+
+class ForgedInner(Struct):
+    name: int = 0
+    note: str = 'default'
+
+
+class ForgedOuter(Struct, forbid_unknown_fields=True):
+    inner: ForgedInner = msgspec.field(default_factory=ForgedInner)
+    keep: str = 'default'
+
+
+class ForgedRenamed(Struct, forbid_unknown_fields=True):
+    """`value` is the attribute name, `v` is the key msgspec reads."""
+    value: int = msgspec.field(name='v', default=0)
+
+
+class ForgedTagged(Struct, tag='a', tag_field='kind'):
+    x: int = 0
+
+
+class ForgedTagBox(Struct, forbid_unknown_fields=True):
+    inner: ForgedTagged = msgspec.field(default_factory=ForgedTagged)
+
+
+class TestUnknownFieldLocationConflict:
+    """
+    An unknown field is reported by a key the model does not declare, so a
+    location whose last segment is a declared field can not be one msgspec
+    reported: the message text was read as a path.
+
+    The values of the real field are healthy, so neither the flags nor
+    `error_value` may claim them as the failure.
+    """
+
+    INJECTED = 'name` - at `$.inner'
+
+    def _data(self):
+        return {
+            self.INJECTED: 1,
+            'inner': {'name': 5, 'note': 'important'},
+            'keep': 'important',
+        }
+
+    def test_load_json_does_not_claim_the_field(self):
+        payload = msgspec.json.encode(self._data())
+
+        detail = assert_failed(load_json_with_error_detail(payload, ForgedOuter))
+
+        assert detail.type is ErrorType.UNKNOWN_FIELD
+        assert detail.loc == ('inner', 'name')
+        assert detail.loc_resolved is False
+        assert detail.error_value is UNSET
+        assert detail.error_value_resolved is False
+
+    def test_convert_does_not_claim_the_field(self):
+        data = self._data()
+
+        detail = assert_failed(convert_with_error_detail(data, ForgedOuter))
+
+        assert detail.type is ErrorType.UNKNOWN_FIELD
+        assert detail.loc == ('inner', 'name')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+        # Read only: the data the caller passed is untouched
+        assert data == self._data()
+
+    def test_resolve_error_does_not_claim_the_field(self):
+        data = self._data()
+        payload = msgspec.json.encode(data)
+        try:
+            msgspec.json.decode(payload, type=ForgedOuter)
+        except ValidationError as exc:
+            error = parse_msgspec_error(exc)
+        else:
+            raise AssertionError('the payload is expected to fail validation')
+
+        detail = resolve_error(error, data, ForgedOuter)
+
+        assert_invariants(detail)
+        assert detail.loc == ('inner', 'name')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+
+    def test_a_genuine_unknown_field_is_resolved(self):
+        """The control: a key no model declares is a real location."""
+        payload = msgspec.json.encode(
+            {'extra': 1, 'inner': {'name': 5}, 'keep': 'important'})
+
+        detail = assert_failed(load_json_with_error_detail(payload, ForgedOuter))
+
+        assert detail.type is ErrorType.UNKNOWN_FIELD
+        assert detail.loc == ('extra',)
+        assert detail.loc_resolved is True
+        assert detail.error_value == 1
+        assert detail.error_value_resolved is True
+
+    def test_the_attribute_name_of_a_renamed_field_is_unknown(self):
+        """The model reads `v`; the attribute name `value` is a real unknown key."""
+        detail = assert_failed(load_json_with_error_detail(b'{"value": 1}', ForgedRenamed))
+
+        assert detail.loc == ('value',)
+        assert detail.loc_resolved is True
+        assert detail.error_value == 1
+
+    def test_the_tag_field_is_a_key_the_model_reads(self):
+        """The tag field is not in the field lists, yet msgspec reads it."""
+        payload = msgspec.json.encode(
+            {'kind` - at `$.inner': 1, 'inner': {'kind': 'a', 'x': 5}})
+
+        detail = assert_failed(load_json_with_error_detail(payload, ForgedTagBox))
+
+        assert detail.type is ErrorType.UNKNOWN_FIELD
+        assert detail.loc == ('inner', 'kind')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False

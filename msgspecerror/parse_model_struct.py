@@ -126,6 +126,38 @@ def get_struct_field_name(model, name, unwrap=True):
     raise AttributeError(f'Type {model} has no field with name="{name}"')
 
 
+def has_struct_field(model, name, unwrap=True):
+    """
+    Check whether a struct reads a payload key as one of its fields
+
+    The key msgspec matches is the encode name of a field, not its attribute
+    name: a renamed field rejects the attribute name as an unknown field. A
+    tagged struct reads one more key than its fields, its tag field, which the
+    field lists do not hold.
+
+    Args:
+        model: A msgspec.Struct class, or a parametrized generic alias of one
+        name (str): Payload key
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        bool: True when the struct reads this key
+
+    Raises:
+        AttributeError: if `model` is not a valid msgspec.Struct
+    """
+    struct_model = unwrap_model(model) if unwrap else model
+    encode_names = getattr(struct_model, '__struct_encode_fields__', None)
+    if encode_names is None:
+        raise AttributeError(f'Type {model} is not a valid msgspec.Struct')
+
+    config = getattr(struct_model, '__struct_config__', None)
+    if config is not None and getattr(config, 'tag', None) is not None and name == config.tag_field:
+        return True
+    return name in encode_names
+
+
 def get_struct_field_typehint(model, name_or_index, unwrap=True):
     """
     Get typehint or annotation of model.field_name

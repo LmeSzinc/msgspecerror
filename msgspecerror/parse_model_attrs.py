@@ -9,6 +9,30 @@ from msgspec import NODEFAULT
 from .parse_type import default_is_accepted, field_typehint, get_default, unwrap_model
 
 
+def has_attrs_field(model, name, unwrap=True):
+    """
+    Check whether an attrs class reads a payload key as one of its fields
+
+    Args:
+        model: An attrs class, or a parametrized generic alias of one
+        name (str): Payload key
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        bool: True when the attrs class declares this key
+
+    Raises:
+        AttributeError: if `model` is not a valid attrs class
+    """
+    attrs_class = unwrap_model(model) if unwrap else model
+    attributes = getattr(attrs_class, '__attrs_attrs__', None)
+    if attributes is None:
+        raise AttributeError(f'Type {model} is not a valid attrs class')
+
+    return any(attribute.name == name for attribute in attributes)
+
+
 def get_attrs_field_typehint(model, name, unwrap=True):
     """
     Get the typehint of an attrs field

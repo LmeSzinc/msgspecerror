@@ -37,6 +37,25 @@ def _annotations(model, unwrap=True):
         raise AttributeError(f'Type {model} is not a valid TypedDict')
 
 
+def has_typeddict_field(model, name, unwrap=True):
+    """
+    Check whether a TypedDict reads a payload key as one of its keys
+
+    Args:
+        model: A TypedDict
+        name (str): Payload key
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        bool: True when the TypedDict declares this key
+
+    Raises:
+        AttributeError: if `model` is not a valid TypedDict
+    """
+    return name in _annotations(model, unwrap=unwrap)
+
+
 def get_typeddict_field_typehint(model, name, unwrap=True):
     """
     Get the typehint of a TypedDict key

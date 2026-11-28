@@ -323,7 +323,7 @@ The repair logic of load_json_with_default:
 
 1. On field validation error, attempts to use the field's default value
 2. If the target path is a `msgspec.Struct`, attempts a default construct — succeeds if all fields have defaults
-3. On an unknown field of a struct with `forbid_unknown_fields=True`, deletes that key and keeps every other value of the row
+3. On an unknown field of a struct with `forbid_unknown_fields=True`, deletes that key and keeps every other value of the row. A location that names a declared field can not be an unknown field: the key text was read as a path, so the call writes nothing and reports `INPUT_REJECTED`
 4. On trailing items of a model that declares a fixed number of array positions (`array_like` struct with `forbid_unknown_fields=True`, a NamedTuple, a fixed-size tuple), deletes the items past that count and keeps the values the fields read
 5. On dict value error, validates again to find the failing value, then deletes the pair (or repairs it with a guessed default when `guess_default=True`); a pair whose nested data can't be repaired is deleted too
 6. On dict key error, validates again to find the failing key, then attempts 1 & 2; removes the key if repair fails
@@ -753,6 +753,7 @@ All `ErrorType` enum members and their corresponding error message formats. `<Pa
   - `"Input rejected: validation failed on struct defaults"` — struct default value validation failed
   - `"Input rejected: a msgspec.Raw field can not be built from an in-memory object"` — `convert` can not build a `msgspec.Raw` field from a decoded object
   - `"Input rejected: a msgspec.Raw field can not be built from a decoded object"` — this msgspec refuses a `Raw` instance, the object can not be rebuilt
+  - `"Input rejected: the error location conflicts with the model"` — an unknown-field location names a key the model declares, so the path was built from the message text and no repair can be based on it
 - Triggered by: The msgspecerror auto-repair loop cannot fix the input, or the input cannot be judged at all (`convert_with_error_detail` on a model with a `msgspec.Raw` field and no other error, or a value msgpack cannot encode at such a field), see 5.4
 - Note: This type is internal to msgspecerror; msgspec itself never produces this error
 

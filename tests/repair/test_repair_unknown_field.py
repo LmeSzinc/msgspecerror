@@ -8,8 +8,9 @@ successful repair and a value that silently lost its data.
 """
 from typing import Dict, List, Optional, Union
 
+import msgspec
 import pytest
-from msgspec import NODEFAULT, Struct
+from msgspec import NODEFAULT, Struct, field
 from msgspec.msgpack import encode as msgpack_encode
 
 from msgspecerror import convert_with_default, load_json_with_default, load_msgpack_with_default
@@ -65,6 +66,29 @@ class TaggedB(Struct, tag='b', forbid_unknown_fields=True):
 
 class CamelStrict(Struct, rename='camel', forbid_unknown_fields=True):
     my_field: int = 0
+
+
+class NamedInner(Struct):
+    name: int = 0
+    note: str = 'default'
+
+
+class StrictOuter(Struct, forbid_unknown_fields=True):
+    inner: NamedInner = field(default_factory=NamedInner)
+    keep: str = 'default'
+
+
+class RenamedValue(Struct, forbid_unknown_fields=True):
+    """The payload key is `v`, `value` is the attribute name and an unknown key."""
+    value: int = field(name='v', default=0)
+
+
+class TaggedKind(Struct, tag='a', tag_field='kind', forbid_unknown_fields=True):
+    x: int = 0
+
+
+class StrictTagBox(Struct, forbid_unknown_fields=True):
+    inner: TaggedKind = field(default_factory=TaggedKind)
 
 
 def repair(data, model, guess_default=False):
@@ -270,6 +294,79 @@ class TestWhatIsNotRepaired:
 
         assert result is NODEFAULT
         assert isinstance(reported, ErrorInfo)
+
+
+class TestAKeyThatForgesTheLocation:
+    """
+    A payload key can hold the path separator, so the text of an unknown-field
+    message can be read as a path msgspec never reported. The model settles it:
+    an unknown field is reported by a key the model does not declare, so a
+    location that names a declared field is no location at all.
+
+    Repairing it would delete the declared field the fake path points at, then
+    give up on the real key anyway. The call refuses instead: nothing is written
+    and the caller gets `INPUT_REJECTED`.
+    """
+
+    INJECTED = 'name` - at `$.inner'
+
+    def _data(self):
+        return {
+            self.INJECTED: 1,
+            'inner': {'name': 5, 'note': 'important'},
+            'keep': 'important',
+        }
+
+    def test_the_walk_refuses_without_writing(self):
+        """The guard fires before the delete, so the real field is still there."""
+        data = self._data()
+        error = ErrorInfo(msg='fake', type=ErrorType.UNKNOWN_FIELD, loc=('inner', 'name'))
+
+        result, _ = _repair_once(data, StrictOuter, error)
+
+        assert result is NODEFAULT
+        assert data == self._data()
+
+    def test_load_json_reports_a_rejection(self):
+        result, errors = load_json_with_default(msgspec.json.encode(self._data()), StrictOuter)
+
+        # The row can not be repaired: the only located error was a forgery
+        assert result == StrictOuter()
+        assert kinds_and_locs(errors) == [(ErrorType.INPUT_REJECTED, ())]
+
+    def test_convert_puts_the_caller_object_back(self):
+        data = self._data()
+
+        result, errors = convert_with_default(data, StrictOuter)
+
+        assert result == StrictOuter()
+        assert kinds_and_locs(errors) == [(ErrorType.INPUT_REJECTED, ())]
+        assert data == self._data()
+
+    def test_a_genuine_unknown_field_is_still_deleted(self):
+        """The control: the key is not declared, so the location is real."""
+        data = {'extra': 1, 'inner': {'name': 5, 'note': 'important'}, 'keep': 'important'}
+
+        result, errors = convert_with_default(data, StrictOuter)
+
+        assert result == StrictOuter(inner=NamedInner(name=5, note='important'), keep='important')
+        assert kinds_and_locs(errors) == [(ErrorType.UNKNOWN_FIELD, ('extra',))]
+
+    def test_the_attribute_name_of_a_renamed_field_is_unknown(self):
+        """msgspec reads the encode name, so `value` is a real unknown key."""
+        result, errors = convert_with_default({'value': 1}, RenamedValue)
+
+        assert result == RenamedValue()
+        assert kinds_and_locs(errors) == [(ErrorType.UNKNOWN_FIELD, ('value',))]
+
+    def test_the_tag_field_is_a_key_the_model_reads(self):
+        """A tagged struct reads its tag field, which is not in the field lists."""
+        data = {'kind` - at `$.inner': 1, 'inner': {'kind': 'a', 'x': 5}}
+
+        result, errors = convert_with_default(data, StrictTagBox)
+
+        assert result == StrictTagBox()
+        assert kinds_and_locs(errors) == [(ErrorType.INPUT_REJECTED, ())]
 
 
 class TestFailedRepairPutsTheKeyBack:

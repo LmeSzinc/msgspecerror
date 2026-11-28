@@ -6,7 +6,7 @@ import pytest
 from msgspec import UNSET, Struct, UnsetType
 from typing_extensions import NotRequired, TypedDict
 
-from msgspecerror.parse_model import get_model_changes
+from msgspecerror.parse_model import get_model_changes, has_field
 
 # --- Test Data Setup ---
 
@@ -48,8 +48,60 @@ class NotAStruct:
 
 
 # =================================================================
-# Test Class for `get_model_changes`
+# Test Classes for the `parse_model` helpers
 # =================================================================
+
+class TestHasField:
+    """The keys each model kind reads, as `has_field` answers them."""
+
+    def test_a_struct_reads_its_encode_names(self):
+        class Renamed(Struct, rename='camel'):
+            some_field: int
+
+        assert has_field(Renamed, 'someField') is True
+        # The attribute name is not the payload key, msgspec reports it as unknown
+        assert has_field(Renamed, 'some_field') is False
+
+    def test_a_tagged_struct_reads_its_tag_field(self):
+        class Tagged(Struct, tag='a', tag_field='kind'):
+            x: int
+
+        assert has_field(Tagged, 'kind') is True
+        assert has_field(Tagged, 'x') is True
+        assert has_field(Tagged, 'nope') is False
+
+    def test_a_dataclass_reads_its_real_fields(self):
+        @dataclasses.dataclass
+        class D:
+            x: int
+            kind: ClassVar[str] = 'd'
+
+        assert has_field(D, 'x') is True
+        # ClassVar is not a field msgspec decodes
+        assert has_field(D, 'kind') is False
+
+    def test_a_typeddict_reads_its_annotations(self):
+        class TD(TypedDict):
+            x: int
+
+        assert has_field(TD, 'x') is True
+        assert has_field(TD, 'y') is False
+
+    def test_an_attrs_class_reads_its_fields(self):
+        @attrs.define
+        class A:
+            x: int = 0
+
+        assert has_field(A, 'x') is True
+        assert has_field(A, 'y') is False
+
+    def test_a_namedtuple_reads_its_fields(self):
+        class NT(NamedTuple):
+            x: int = 0
+
+        assert has_field(NT, 'x') is True
+        assert has_field(NT, 'y') is False
+
 
 class TestGetModelChanges:
     """Tests for the `get_model_changes` utility function."""

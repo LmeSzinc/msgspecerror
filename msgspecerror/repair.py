@@ -13,12 +13,18 @@ from .locate import (
 )
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, parse_msgspec_error
-from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
+from .parse_model import get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
+
+
+# Returned in place of an error when the location contradicts the model. It is
+# never handed to a caller: the repair gives up and reports INPUT_REJECTED,
+# because no write based on such a location can be trusted.
+_LOCATION_CONFLICT = object()
 
 
 class _Undo:
@@ -269,9 +275,11 @@ def _repair_once(
         undo (_Undo | None): The journal of the caller's object, None when the
             object is freshly decoded and nobody else holds it
     Returns:
-        tuple[Any, ErrorInfo | _NoDefault]: (obj, error) the repaired object and fixed error.
-            If repair failed, obj will be NODEFAULT.
-            If this error is not consider as an error, error will be NODEFAULT and won't be collected.
+        tuple[Any, ErrorInfo | _NoDefault | object]: (obj, error) the repaired object
+            and fixed error. If repair failed, obj will be NODEFAULT. If this
+            error is not considered an error, error will be NODEFAULT and won't
+            be collected. If the location contradicts the model, error is
+            `_LOCATION_CONFLICT` and nothing has been written.
     """
     # The error comes from the parse layer, so its location is a marked tuple
     # already: a dict placeholder is the marker, a field named `...` is a plain
@@ -605,6 +613,14 @@ def _repair_once(
                 # it are still in the object, and the next round reports whatever
                 # else is wrong with this row.
                 if error.type is _UNKNOWN_FIELD:
+                    if has_field(model, part, known_struct_type=model_kind):
+                        # msgspec reports an unknown field by the key it could not
+                        # read, and a key the model declares is never that key.
+                        # The path was built from the message text instead (a
+                        # payload key can spell ` - at `$...`), so deleting
+                        # `part` would delete real data. No repair can be based
+                        # on this location.
+                        return NODEFAULT, _LOCATION_CONFLICT
                     if undo is not None:
                         undo.touch(obj)
                     try:
@@ -867,6 +883,14 @@ def _handle_obj_repair(
             # repair once
             raw_obj, error = _repair_once(
                 raw_obj, model, error, guess_default=guess_default, kwargs=kwargs, undo=undo)
+            if error is _LOCATION_CONFLICT:
+                # Nothing was written, the object is left as the caller passed
+                # it (or is freshly decoded and dropped). The caller gets an
+                # explicit verdict instead of a row that silently lost a field
+                # the message only pretended to name.
+                collected_errors.append(
+                    ErrorInfoDetail(const.MSG_LOCATION_CONFLICT, type=ErrorType.INPUT_REJECTED, loc=()))
+                return _give_up(model, guess_default, collected_errors, undo)
             if error is not NODEFAULT:
                 # The walk is done with this error, it is handed back to the
                 # caller from here on: the location is rendered now, and only a

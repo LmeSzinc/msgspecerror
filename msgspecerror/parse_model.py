@@ -7,19 +7,21 @@ TypedDict is a plain dict, and a dataclass or attrs class is an object with
 attributes. Each kind keeps its own module, and this one picks the right one
 from `is_struct_like()`.
 """
-from .parse_model_attrs import get_attrs_field_default, get_attrs_field_typehint, get_attrs_model_changes
+from .parse_model_attrs import (
+    get_attrs_field_default, get_attrs_field_typehint, get_attrs_model_changes, has_attrs_field
+)
 from .parse_model_dataclass import (
-    get_dataclass_field_default, get_dataclass_field_typehint, get_dataclass_model_changes
+    get_dataclass_field_default, get_dataclass_field_typehint, get_dataclass_model_changes, has_dataclass_field
 )
 from .parse_model_namedtuple import (
-    get_namedtuple_field_default, get_namedtuple_field_typehint, get_namedtuple_model_changes
+    get_namedtuple_field_default, get_namedtuple_field_typehint, get_namedtuple_model_changes, has_namedtuple_field
 )
 from .parse_model_struct import (
-    get_struct_field_default, get_struct_field_name, get_struct_field_typehint, get_struct_model_changes,
+    get_struct_field_default, get_struct_field_name, get_struct_field_typehint, get_struct_model_changes, has_struct_field,
     is_struct_arraylike
 )
 from .parse_model_typeddict import (
-    get_typeddict_field_default, get_typeddict_field_typehint, get_typeddict_model_changes
+    get_typeddict_field_default, get_typeddict_field_typehint, get_typeddict_model_changes, has_typeddict_field
 )
 from .parse_type import is_struct_like
 
@@ -111,6 +113,47 @@ def get_field_typehint(model, name, known_struct_type=None, unwrap=True):
         return get_namedtuple_field_typehint(model, name, unwrap=unwrap)
     if known_struct_type == 'attrs':
         return get_attrs_field_typehint(model, name, unwrap=unwrap)
+
+    raise AttributeError(f'Type {model} is not a struct-like model')
+
+
+def has_field(model, name, known_struct_type=None, unwrap=True):
+    """
+    Check whether a model reads a payload key as one of its fields
+
+    The name has to be the one msgspec matches a payload key against, which is the
+    encode name of a struct field rather than its attribute name: a renamed field
+    rejects the attribute name as an unknown field. A tagged struct reads its tag
+    field too. Every other model kind has no rename, so the field name is the key.
+
+    Args:
+        model: A `msgspec.Struct`, dataclass, TypedDict, NamedTuple or attrs
+            class, or a parametrized generic alias of one
+        name (str): Payload key, as the input and the error path spell it
+        known_struct_type (str): Defaults to None. The model kind as returned by
+            `is_struct_like()`, when the caller already knows it
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        bool: True when the model declares a field under this payload key
+
+    Raises:
+        AttributeError: if `model` is not a struct-like model
+    """
+    if known_struct_type is None:
+        known_struct_type = is_struct_like(model, unwrap=unwrap)
+
+    if known_struct_type == 'struct':
+        return has_struct_field(model, name, unwrap=unwrap)
+    if known_struct_type == 'dataclass':
+        return has_dataclass_field(model, name, unwrap=unwrap)
+    if known_struct_type == 'typeddict':
+        return has_typeddict_field(model, name, unwrap=unwrap)
+    if known_struct_type == 'namedtuple':
+        return has_namedtuple_field(model, name, unwrap=unwrap)
+    if known_struct_type == 'attrs':
+        return has_attrs_field(model, name, unwrap=unwrap)
 
     raise AttributeError(f'Type {model} is not a struct-like model')
 

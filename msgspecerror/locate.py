@@ -150,8 +150,9 @@ def _snapshot_field_names(model, model_kind):
         model_kind (str): Its kind, as `is_struct_like()` names it
 
     Returns:
-        tuple[str] | None: The attribute names, or None when this kind has none
-            or the names can not be used as dict keys
+        tuple[str] | None: The attribute names, or None when this kind has none,
+            the kind-specific attribute is missing, or the names can not be used
+            as dict keys
     """
     model_class = unwrap_model(model)
     if model_kind == 'struct':
@@ -165,8 +166,12 @@ def _snapshot_field_names(model, model_kind):
         # `__dataclass_fields__` also holds the `ClassVar` and `InitVar` pseudo
         # fields, which msgspec decodes neither of. A real field is marked by the
         # private `_FIELD`, the same marker `parse_model_dataclass._field()` reads.
+        fields = getattr(model_class, '__dataclass_fields__', None)
+        if fields is None:
+            # Not a dataclass, so it has no attributes to snapshot
+            return None
         names = []
-        for name, field in getattr(model_class, '__dataclass_fields__', {}).items():
+        for name, field in fields.items():
             try:
                 field_type = field._field_type.name
             except AttributeError:
@@ -175,7 +180,11 @@ def _snapshot_field_names(model, model_kind):
                 names.append(name)
         return tuple(names) if names else None
     if model_kind == 'attrs':
-        return tuple(f.name for f in getattr(model_class, '__attrs_attrs__', ()))
+        attributes = getattr(model_class, '__attrs_attrs__', None)
+        if attributes is None:
+            # Not an attrs class, so it has no attributes to snapshot
+            return None
+        return tuple(attribute.name for attribute in attributes)
     return None
 
 

@@ -68,6 +68,12 @@ MAXIMUM_REPAIR = 100
 MSG_RAW_FROM_MEMORY = 'Input rejected: a msgspec.Raw field can not be built from an in-memory object'
 MSG_RAW_FROM_DECODED = 'Input rejected: a msgspec.Raw field can not be built from a decoded object'
 
+# Verdict for an error whose location contradicts the model. An unknown field is
+# reported by a key the model does not declare, so a location that names a
+# declared field was built from the message text, not reported by msgspec: no
+# repair based on it can be trusted.
+MSG_LOCATION_CONFLICT = 'Input rejected: the error location conflicts with the model'
+
 # Shared utf8_error type for public repair API
 T_utf8_error = Literal['strict', 'replace', 'ignore']
 

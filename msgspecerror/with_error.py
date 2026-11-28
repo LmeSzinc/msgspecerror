@@ -28,7 +28,7 @@ from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
     parse_msgspec_error
 )
-from .parse_model import get_field_typehint, is_arraylike
+from .parse_model import get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
@@ -53,6 +53,11 @@ _ARRAY_ORIGINS = frozenset({list, tuple, set, frozenset})
 # impossible to tell apart.
 _NO_VALUE = object()
 
+# The location contradicts the model, so the walk can not confirm it. It is not
+# the NODEFAULT answer of a path that merely stops: that one still holds a
+# location the message accounts for. This one is not a location at all.
+_LOCATION_CONFLICT = object()
+
 
 def _missing_value(loc, index, keys, error_type=None):
     """
@@ -73,10 +78,10 @@ def _missing_value(loc, index, keys, error_type=None):
         tuple[list, Any, bool] | NODEFAULT: (keys, `_NO_VALUE`, resolved) when
             the tail is literal but holds no value, or the NODEFAULT sentinel
             when the tail still holds a placeholder. `resolved` says whether the
-            stop is one the message itself accounts for: a missing or unknown
-            field is reported by where it should have been, so a literal tail
-            there is the location. Any other error is about a value msgspec did
-            read, so a path that stops short did not reach it.
+            stop is one the message itself accounts for: a missing field is
+            reported by where it should have been, so a literal tail there is
+            the location. Any other error is about a value msgspec did read, so
+            a path that stops short did not reach it.
     """
     tail = loc[index:]
     for part in tail:
@@ -89,7 +94,11 @@ def _missing_value(loc, index, keys, error_type=None):
         part_type = type(part)
         if part_type is not int and part_type is not str:
             return NODEFAULT
-    names_the_field = error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD
+    # A missing field is reported by where it should have been, so a literal
+    # tail is its location. An unknown field is reported by a key msgspec did
+    # read, so a walk that can not find that key is contradicting the message:
+    # nothing is confirmed there.
+    names_the_field = error_type is _MISSING_FIELD
     return keys + list(tail), _NO_VALUE, names_the_field
 
 
@@ -250,11 +259,12 @@ def _resolve_loc(loc, data, model, options, error_type=None):
             as "no such name"
 
     Returns:
-        tuple[list, Any, bool] | NODEFAULT: (keys, value, resolved) with every
-            placeholder replaced by the real key, or the NODEFAULT sentinel
-            when a placeholder can not be resolved. The value is `_NO_VALUE`
-            when the path reached an entry that holds no value, and `resolved`
-            says whether the walk reached the end of the path.
+        tuple[list, Any, bool] | NODEFAULT | object: (keys, value, resolved)
+            with every placeholder replaced by the real key, the NODEFAULT
+            sentinel when a placeholder can not be resolved, or
+            `_LOCATION_CONFLICT` when the location contradicts the model. The
+            value is `_NO_VALUE` when the path reached an entry that holds no
+            value, and `resolved` says whether the walk reached the end.
     """
     keys = []
     obj = data
@@ -346,6 +356,14 @@ def _resolve_loc(loc, data, model, options, error_type=None):
                 # A name here is a mismatch, even if the data happens to be a
                 # dict that holds that key.
                 return NODEFAULT
+            if is_last and error_type is _UNKNOWN_FIELD \
+                    and has_field(model, part, known_struct_type=model_kind):
+                # msgspec reports an unknown field by the key it could not read.
+                # A key the model declares can never be that key, so the message
+                # and the model disagree: the path was built from the key text
+                # (a payload key may hold ` - at `$...`) rather than reported by
+                # msgspec. Nothing here is a location to point a caller at.
+                return _LOCATION_CONFLICT
             # An object model is read from a mapping, or from the attributes of
             # a source object when the failed call used `from_attributes=True`
             if _is_mapping(obj):
@@ -519,6 +537,13 @@ def _resolve_error_with(error, data, model, options):
         # The location is already marked, the failure path does not derive it
         # from the message again
         return _unresolved_detail(error, loc)
+    if resolved is _LOCATION_CONFLICT:
+        # The model says the location can not be the one the message describes.
+        # The path is still handed back for a human to read, but no segment of
+        # it is confirmed, and no value there is the offending one.
+        return ErrorInfoDetail(
+            msg=error.msg, type=error.type, loc=_render_loc(loc), ctx=error.ctx,
+            loc_resolved=False)
 
     keys, value, loc_resolved = resolved
     # `_NO_VALUE` is the walk's own "reached the entry, nothing to collect".

@@ -57,6 +57,30 @@ def _resolve_name(model, field_names, name_or_index):
     raise AttributeError(f'Type {model} has no field with name="{name_or_index}"')
 
 
+def has_namedtuple_field(model, name, unwrap=True):
+    """
+    Check whether a NamedTuple has a field with this name
+
+    A NamedTuple is decoded from an array, so msgspec addresses its fields by
+    position and never reports a name for one. The check is here so a name-keyed
+    question has an answer for every model kind.
+
+    Args:
+        model: A NamedTuple class
+        name (str): Field name
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        bool: True when the NamedTuple declares this field
+
+    Raises:
+        AttributeError: if `model` is not a valid NamedTuple
+    """
+    field_names, _ = _fields(model, unwrap=unwrap)
+    return name in field_names
+
+
 def get_namedtuple_field_typehint(model, name_or_index, unwrap=True):
     """
     Get the typehint of a NamedTuple field
