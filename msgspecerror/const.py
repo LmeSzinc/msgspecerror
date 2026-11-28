@@ -86,6 +86,18 @@ MSG_REPAIR_STALLED = 'Input rejected: the same location failed again after it wa
 # run long; this is the outer bound that keeps a long input from running forever.
 MSG_REPAIR_EXHAUSTED = 'Input rejected: too many repair cycles'
 
+# Verdict for a model whose own code refuses the repaired object. `__post_init__`,
+# a `dec_hook` or another validator runs after the repair wrote its value and
+# raised, so the write is not what failed: rules only the model knows reject the
+# result. The same repair can not change that, so the loop gives up at once.
+MSG_STRUCT_DEFAULTS = 'Input rejected: validation failed on struct defaults'
+
+# Verdicts for a unicode repair that ran out of rounds. Both are guards rather
+# than expected outcomes: the repair rewrites every offending string in one pass,
+# so a second round normally succeeds.
+MSG_UNICODE_ENCODE_FAILED = 'Input rejected: failed to solve UnicodeEncodeError'
+MSG_UNICODE_DECODE_FAILED = 'Input rejected: failed to solve UnicodeDecodeError'
+
 # Shared utf8_error type for public repair API
 T_utf8_error = Literal['strict', 'replace', 'ignore']
 
@@ -529,11 +541,10 @@ class ErrorType(str, Enum):
     Internal error type used by ``msgspecerror`` — never raised by msgspec
     itself.
 
-    Emitted by the repair loop when a single input requires more than 100
-    repair attempts, and when a repair writes one location only to see the
-    same error there again. Both caps prevent server resource exhaustion from
-    maliciously crafted inputs that repeatedly trigger new errors after
-    each repair cycle.
+    Emitted by the repair loop when it can not repair the input, or can not
+    judge it at all. A location that fails again after it was repaired ends the
+    loop, and ``MAXIMUM_REPAIR`` caps the total, so an input that keeps
+    producing new errors can not keep a worker busy.
 
     Note:
         This is an ``msgspecerror``-internal type. It does not correspond
@@ -552,4 +563,13 @@ class ErrorType(str, Enum):
         __post_init__, dec_hook, etc, have conflicts with field defaults.
         e.g. field struct writes `amount: int = 0`,
         but __post_init__ checks `if self.amount < 1: raise ValueError`
+
+    Format: "Input rejected: the error location conflicts with the model"
+    Triggered by: An unknown-field location that names a key the model declares.
+
+    Format: "Input rejected: failed to solve UnicodeEncodeError"
+    Triggered by: A lone surrogate survived every round of the json repair.
+
+    Format: "Input rejected: failed to solve UnicodeDecodeError"
+    Triggered by: A msgpack payload stayed undecodable after every round.
     """

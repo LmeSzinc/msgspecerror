@@ -1059,7 +1059,7 @@ def _handle_obj_repair(
             # WRAPPED_ERROR. Retrying the same fix won't help — bail immediately.
             if error.type is ErrorType.WRAPPED_ERROR:
                 rejected = ErrorInfoDetail(
-                    'Input rejected: validation failed on struct defaults',
+                    const.MSG_STRUCT_DEFAULTS,
                     type=ErrorType.INPUT_REJECTED, loc=())
                 collected_errors.append(rejected)
                 return _give_up(model, guess_default, collected_errors, undo)
@@ -1320,7 +1320,7 @@ def load_json_with_default(
     # this shouldn't happen
     result = get_default(model, guess_default=guess_default, return_obj=True)
     rejected = ErrorInfoDetail(
-        'Input rejected: failed to solve UnicodeEncodeError',
+        const.MSG_UNICODE_ENCODE_FAILED,
         type=ErrorType.INPUT_REJECTED, loc=())
     collected_errors.append(rejected)
     return result, collected_errors
@@ -1491,7 +1491,7 @@ def load_msgpack_with_default(
     # Exhausted retries – shouldn't happen after the slow walker
     result = get_default(model, guess_default=guess_default, return_obj=True)
     rejected = ErrorInfoDetail(
-        'Input rejected: failed to solve UnicodeDecodeError',
+        const.MSG_UNICODE_DECODE_FAILED,
         type=ErrorType.INPUT_REJECTED, loc=())
     return result, unicode_errors + [rejected]
 
