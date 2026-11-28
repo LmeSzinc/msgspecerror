@@ -96,10 +96,11 @@ result, errors = load_json_with_default(data, BotConfig)
 print(result)
 # BotConfig(provider='deepseek', mode='agent')
 print(errors)
-# [ErrorInfo(msg="Invalid enum value 'deepsleep' - at `$.provider`",
-#            type=<ErrorType.INVALID_ENUM_VALUE>,
-#            loc=('provider',),
-#            ctx=ErrorCtx())]
+# [ErrorInfoDetail(msg="Invalid enum value 'deepsleep' - at `$.provider`",
+#                 type=<ErrorType.INVALID_ENUM_VALUE>,
+#                 loc=('provider',),
+#                 ctx=ErrorCtx(),
+#                 loc_resolved=True)]
 ```
 
 `*_with_default` 系列一共有 `convert_with_default`, `load_json_with_default`, `load_msgpack_with_default` 三个函数。
@@ -308,8 +309,10 @@ def load_json_with_default(
         *,
         utf8_error: Literal['strict', 'replace', 'ignore'] = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
+
+收集到的错误是 `ErrorInfoDetail`（与 3.2 同一类型）：修复会删除或替换掉出错的值，所以只报告位置、不附带值（`error_value` 为 `UNSET`、`error_value_resolved` 为 `False`）。判断位置是否可信请读 `loc_resolved`，不要去 `loc` 里找占位符：`True` 表示每一段都是具体名字或下标，可以直接寻址；`False` 不做任何保证。
 
 `guess_default` 控制模型没有提供默认值时，校验失败的值如何修复：
 
@@ -369,8 +372,10 @@ def load_msgpack_with_default(
         *,
         utf8_error: Literal['strict', 'replace', 'ignore'] = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
+
+收集到的错误同样是 `ErrorInfoDetail`，见 3.3。
 
 与 `load_json_with_default` 的使用一样：`guess_default` 的含义、修复顺序、`utf8_error` 的三种取值都相同，区别是负载必须是 bytes-like，不能传 `str`。
 
@@ -419,7 +424,7 @@ def convert_with_default(
         *,
         guess_default: bool = False,
         **kwargs,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
 
 - 成功 `(obj, [])`；失败时与 `load_*_with_default` 的结果一致
@@ -449,10 +454,11 @@ print(result)
 print(data)
 # {'items': {'apple': {'amount': 0}}}   ← 输入被就地修改
 print(errors)
-# [ErrorInfo(msg='Expected `int`, got `str` - at `$.items[...].amount`',
-#            type=<ErrorType.TYPE_MISMATCH>,
-#            loc=('items', 'apple', 'amount'),
-#            ctx=ErrorCtx(expected='int', got='str'))]
+# [ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.items[...].amount`',
+#                 type=<ErrorType.TYPE_MISMATCH>,
+#                 loc=('items', 'apple', 'amount'),
+#                 ctx=ErrorCtx(expected='int', got='str'),
+#                 loc_resolved=True)]
 ```
 
 ### 3.10 结构化解析异常
@@ -788,10 +794,11 @@ result, errors = load_json_with_default(data, Inventory)
 print(result)
 # Inventory(items={'apple': ItemInfo(amount=0)})
 print(errors)
-# [ErrorInfo(msg='Expected `int`, got `str` - at `$.items[...].amount`',
-#            type=<ErrorType.TYPE_MISMATCH>,
-#            loc=('items', 'apple', 'amount'),
-#            ctx=ErrorCtx(expected='int', got='str'))]
+# [ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.items[...].amount`',
+#                 type=<ErrorType.TYPE_MISMATCH>,
+#                 loc=('items', 'apple', 'amount'),
+#                 ctx=ErrorCtx(expected='int', got='str'),
+#                 loc_resolved=True)]
 ```
 
 ### 5.3 校验大型msgpack发生多个UnicodeDecodeError时，自动修复可能性能不佳

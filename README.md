@@ -96,10 +96,11 @@ result, errors = load_json_with_default(data, BotConfig)
 print(result)
 # BotConfig(provider='deepseek', mode='agent')
 print(errors)
-# [ErrorInfo(msg="Invalid enum value 'deepsleep' - at `$.provider`",
-#            type=<ErrorType.INVALID_ENUM_VALUE>,
-#            loc=('provider',),
-#            ctx=ErrorCtx())]
+# [ErrorInfoDetail(msg="Invalid enum value 'deepsleep' - at `$.provider`",
+#                 type=<ErrorType.INVALID_ENUM_VALUE>,
+#                 loc=('provider',),
+#                 ctx=ErrorCtx(),
+#                 loc_resolved=True)]
 ```
 
 The `*_with_default` family has three functions: `convert_with_default`, `load_json_with_default`, `load_msgpack_with_default`.
@@ -308,8 +309,10 @@ def load_json_with_default(
         *,
         utf8_error: Literal['strict', 'replace', 'ignore'] = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
+
+Each collected error is an `ErrorInfoDetail`, the type section 3.2 describes: a repair deletes or replaces the failing value, so only the location is reported, never the value (`error_value` is `UNSET`, `error_value_resolved` is `False`). Read `loc_resolved` instead of scanning `loc` for a placeholder: `True` means every segment is a concrete name or index and can be addressed directly, `False` promises nothing.
 
 `guess_default` controls how a value that fails validation is repaired when the model provides no default:
 
@@ -369,8 +372,10 @@ def load_msgpack_with_default(
         *,
         utf8_error: Literal['strict', 'replace', 'ignore'] = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
+
+The collected errors are `ErrorInfoDetail` too, see 3.3.
 
 Used exactly like `load_json_with_default`: the meaning of `guess_default`, the repair order and the three `utf8_error` modes are all the same, except the payload must be bytes-like and a `str` is rejected.
 
@@ -419,7 +424,7 @@ def convert_with_default(
         *,
         guess_default: bool = False,
         **kwargs,
-) -> Tuple[Any, List[ErrorInfo]]: ...
+) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
 
 - success `(obj, [])`; on failure the result is the same as `load_*_with_default`
@@ -449,10 +454,11 @@ print(result)
 print(data)
 # {'items': {'apple': {'amount': 0}}}   ← the input was modified in place
 print(errors)
-# [ErrorInfo(msg='Expected `int`, got `str` - at `$.items[...].amount`',
-#            type=<ErrorType.TYPE_MISMATCH>,
-#            loc=('items', 'apple', 'amount'),
-#            ctx=ErrorCtx(expected='int', got='str'))]
+# [ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.items[...].amount`',
+#                 type=<ErrorType.TYPE_MISMATCH>,
+#                 loc=('items', 'apple', 'amount'),
+#                 ctx=ErrorCtx(expected='int', got='str'),
+#                 loc_resolved=True)]
 ```
 
 ### 3.10 Parsing exceptions into structured objects
@@ -788,10 +794,11 @@ result, errors = load_json_with_default(data, Inventory)
 print(result)
 # Inventory(items={'apple': ItemInfo(amount=0)})
 print(errors)
-# [ErrorInfo(msg='Expected `int`, got `str` - at `$.items[...].amount`',
-#            type=<ErrorType.TYPE_MISMATCH>,
-#            loc=('items', 'apple', 'amount'),
-#            ctx=ErrorCtx(expected='int', got='str'))]
+# [ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.items[...].amount`',
+#                 type=<ErrorType.TYPE_MISMATCH>,
+#                 loc=('items', 'apple', 'amount'),
+#                 ctx=ErrorCtx(expected='int', got='str'),
+#                 loc_resolved=True)]
 ```
 
 ### 5.3 Auto-repair may be slow on a large msgpack with multiple UnicodeDecodeErrors

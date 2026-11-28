@@ -13,11 +13,11 @@ from .locate import (
 )
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
-    ErrorInfo, _UNKNOWN_FIELD, _parse_msgspec_error_marked, _render_error,
+    ErrorInfo, ErrorInfoDetail, _UNKNOWN_FIELD, _parse_msgspec_error_marked,
     parse_msgspec_error)
 from .parse_model import get_field_default, get_field_name, get_field_typehint, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
-from .parse_path import _DICT_KEY, _DICT_VALUE
+from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
@@ -731,6 +731,33 @@ def _rebuild(raw_obj, model, codec, decoder, kwargs):
     return DECODERS[codec](packed, type=model, **options)
 
 
+def _collected_detail(error, walked):
+    """
+    Build the detail an error is collected as by a repair family.
+
+    The repair family reports where an entry failed, not what it held: the walk
+    deletes or replaces the offending value, so it is gone by the time a caller
+    reads the error. `error_value` therefore stays `UNSET` and
+    `error_value_resolved` stays False, and the location is the whole answer.
+
+    Args:
+        error (ErrorInfo): The error to hand back, its location may hold markers
+        walked (bool): Whether the repair walk reached this error's entry, so the
+            location is what the walk found and not the path text it started
+            from. False for an error whose location was never walked
+
+    Returns:
+        ErrorInfoDetail: The error with a location a caller can read. Its
+            `loc_resolved` is True only when the walk confirmed the location and
+            no placeholder is left, so True means every segment addresses the
+            input and can be handed to a caller, while False promises nothing
+    """
+    rendered = _render_loc(error.loc)
+    return ErrorInfoDetail(
+        msg=error.msg, type=error.type, loc=rendered, ctx=error.ctx,
+        loc_resolved=walked and rendered is error.loc)
+
+
 def _give_up(model, guess_default, errors, undo):
     """
     Answer with a default object, after putting back what a repair has written.
@@ -738,12 +765,13 @@ def _give_up(model, guess_default, errors, undo):
     Args:
         model (type): The target type to decode into.
         guess_default (bool): Defaults to False, see `_repair_once`
-        errors (list[ErrorInfo]): The errors collected so far
+        errors (list[ErrorInfoDetail]): The errors collected so far
         undo (_Undo | None): The journal of the caller's object, None when the
             object is freshly decoded and nobody else holds it
 
     Returns:
-        tuple[Any, list[ErrorInfo]]: The default object, or NODEFAULT, and the errors
+        tuple[Any, list[ErrorInfoDetail]]: The default object, or NODEFAULT, and
+            the errors
     """
     if undo is not None:
         # Half repaired input is worse than the input the caller passed: a
@@ -755,7 +783,7 @@ def _give_up(model, guess_default, errors, undo):
 def _handle_obj_repair(
         raw_obj, model, error: ValidationError, guess_default=False, kwargs=None, codec=None, decoder=None,
         raw_spans=None, undo=None
-) -> "tuple[Any, list[ErrorInfo]]":
+) -> "tuple[Any, list[ErrorInfoDetail]]":
     """
     Args:
         raw_obj (Any):
@@ -781,7 +809,9 @@ def _handle_obj_repair(
             None, the object belongs to the library and is discarded anyway.
 
     Returns:
-        tuple[any, list[ErrorInfo]]:
+        tuple[any, list[ErrorInfoDetail]]: (result, errors) validated result and a
+            list of collected errors, each a detail whose `loc_resolved` says
+            whether the location is the one the walk confirmed
     """
     error = _parse_msgspec_error_marked(error)
     # `codec is None` means the failed call was `convert`, the only direction
@@ -830,9 +860,9 @@ def _handle_obj_repair(
                 # The path can not be walked, or the value there is one msgpack
                 # can not carry, so the field can not be restored
                 if codec is None:
-                    rejected = ErrorInfo(const.MSG_RAW_FROM_MEMORY, type=ErrorType.INPUT_REJECTED, loc=())
+                    rejected = ErrorInfoDetail(const.MSG_RAW_FROM_MEMORY, type=ErrorType.INPUT_REJECTED, loc=())
                     return _give_up(model, guess_default, [rejected], undo)
-                collected_errors.append(_render_error(error))
+                collected_errors.append(_collected_detail(error, False))
                 return _give_up(model, guess_default, collected_errors, undo)
             raw_obj = filled
         else:
@@ -841,8 +871,9 @@ def _handle_obj_repair(
                 raw_obj, model, error, guess_default=guess_default, kwargs=kwargs, undo=undo)
             if error is not NODEFAULT:
                 # The walk is done with this error, it is handed back to the
-                # caller from here on: the location is rendered now
-                collected_errors.append(_render_error(error))
+                # caller from here on: the location is rendered now, and only a
+                # round that did not give up counts as a located one
+                collected_errors.append( _collected_detail(error, raw_obj is not NODEFAULT))
 
             # repair failed
             if raw_obj is NODEFAULT:
@@ -860,20 +891,20 @@ def _handle_obj_repair(
             # User-code errors (__post_init__, dec_hook, etc.) are wrapped as
             # WRAPPED_ERROR. Retrying the same fix won't help — bail immediately.
             if error.type is ErrorType.WRAPPED_ERROR:
-                rejected = ErrorInfo(
+                rejected = ErrorInfoDetail(
                     'Input rejected: validation failed on struct defaults',
                     type=ErrorType.INPUT_REJECTED, loc=())
                 collected_errors.append(rejected)
                 return _give_up(model, guess_default, collected_errors, undo)
 
-    rejected = ErrorInfo(rejected_msg, type=ErrorType.INPUT_REJECTED, loc=())
+    rejected = ErrorInfoDetail(rejected_msg, type=ErrorType.INPUT_REJECTED, loc=())
     collected_errors.append(rejected)
     return _give_up(model, guess_default, collected_errors, undo)
 
 
 def _handle_root_error(
         model: Any, error, guess_default=False
-) -> "tuple[Any, list[ErrorInfo]]":
+) -> "tuple[Any, list[ErrorInfoDetail]]":
     """
     Args:
         model (type): The target type to decode into.
@@ -881,9 +912,11 @@ def _handle_root_error(
         guess_default (bool): Defaults to False, see `_repair_once`
 
     Returns:
-        tuple[any, list[ErrorInfo]]:
+        tuple[any, list[ErrorInfoDetail]]: The default object, and the error that
+            stopped the call. Nothing in the document could be repaired there, so
+            no location is confirmed and `loc_resolved` is False
     """
-    collected_errors = [_render_error(_parse_msgspec_error_marked(error))]
+    collected_errors = [_collected_detail(_parse_msgspec_error_marked(error), False)]
     # try if model can be default constructed
     return get_default(model, guess_default=guess_default, return_obj=True), collected_errors
 
@@ -901,7 +934,7 @@ def _handle_json_encode_repair(
         error,
         *,
         utf8_error: T_utf8_error,
-) -> "tuple[str, list[ErrorInfo]]":
+) -> "tuple[str, list[ErrorInfoDetail]]":
     """
     Repair a str payload that can not be encoded to utf-8.
 
@@ -916,20 +949,21 @@ def _handle_json_encode_repair(
         utf8_error (str): 'replace' to write U+FFFD, 'ignore' to drop it
 
     Returns:
-        tuple[str, list[ErrorInfo]]: (repaired payload, the original error)
+        tuple[str, list[ErrorInfoDetail]]: (repaired payload, the original error).
+            The error is at the root, so its location is concrete as it stands
     """
     if utf8_error == 'ignore':
         data = _LONE_SURROGATE.sub('', data)
     else:
         data = _LONE_SURROGATE.sub('\ufffd', data)
-    return data, [parse_msgspec_error(error)]
+    return data, [_collected_detail(parse_msgspec_error(error), True)]
 
 
 def _handle_json_unicode_repair(
         data,
         *,
         utf8_error: T_utf8_error,
-) -> "tuple[bytes | str, list[ErrorInfo]]":
+) -> "tuple[bytes | str, list[ErrorInfoDetail]]":
     """
     Helper function to repair json data that has unicode error
 
@@ -938,7 +972,7 @@ def _handle_json_unicode_repair(
         utf8_error (str): 'replace' to write U+FFFD, 'ignore' to drop it
 
     Returns:
-        tuple[bytes | str, list[ErrorInfo]]: The repaired payload and the errors
+        tuple[bytes | str, list[ErrorInfoDetail]]: The repaired payload and the errors
     """
     if type(data) is not bytes:
         # A `memoryview` has no `.decode()`. The payload only reaches here on the
@@ -972,7 +1006,7 @@ def load_json_with_default(
         *,
         utf8_error: T_utf8_error = ...,
         guess_default: bool = ...,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 @overload
@@ -982,7 +1016,7 @@ def load_json_with_default(
         *,
         utf8_error: T_utf8_error = ...,
         guess_default: bool = ...,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 def load_json_with_default(
@@ -991,7 +1025,7 @@ def load_json_with_default(
         *,
         utf8_error: T_utf8_error = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]:
+) -> Tuple[Any, List[ErrorInfoDetail]]:
     """
     Decodes bytes, substituting defaults for fields that fail validation or have invalid unicode.
 
@@ -1016,11 +1050,16 @@ def load_json_with_default(
             and a repair that can't find a default fails, falling back to the root default.
 
     Returns:
-        tuple[any, list[ErrorInfo]]: (result, errors) validated result and a list of collected errors
+        tuple[any, list[ErrorInfoDetail]]: (result, errors) validated result and a
+            list of collected errors
             If validate failed and model (or any deeply nested field) can't be default constructed,
             (e.g. model has a required field) result would be NODEFAULT
             Note that it's function caller's duty to check if result is NODEFAULT,
                 and decide whether to generate a default or raise error.
+            Each error is an `ErrorInfoDetail`: read `loc_resolved` instead of
+                looking for a placeholder in `loc`, it is True only when the walk
+                confirmed the location as one concrete entry. `error_value` is
+                not collected, the repair has already replaced the value.
 
     Examples:
         class SimpleStruct(Struct):
@@ -1034,8 +1073,9 @@ def load_json_with_default(
         print(result)
         # NestedStruct(s=SimpleStruct(a=0, b='good'), c=123)
         print(errors)
-        # [ErrorInfo(msg='Expected `int`, got `str` - at `$.s.a`',
-        # type=<ErrorType.TYPE_MISMATCH>, loc=('s', 'a'), ctx=ErrorCtx())]
+        # [ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.s.a`',
+        # type=<ErrorType.TYPE_MISMATCH>, loc=('s', 'a'), ctx=ErrorCtx(),
+        # loc_resolved=True)]
     """
     # The class check only picks the decoder and the model: a payload that
     # decodes is never repaired, so the `convert` options are resolved in the
@@ -1111,7 +1151,7 @@ def load_json_with_default(
 
     # this shouldn't happen
     result = get_default(model, guess_default=guess_default, return_obj=True)
-    rejected = ErrorInfo(
+    rejected = ErrorInfoDetail(
         'Input rejected: failed to solve UnicodeEncodeError',
         type=ErrorType.INPUT_REJECTED, loc=())
     collected_errors.append(rejected)
@@ -1125,7 +1165,7 @@ def load_msgpack_with_default(
         *,
         utf8_error: T_utf8_error = ...,
         guess_default: bool = ...,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 @overload
@@ -1135,7 +1175,7 @@ def load_msgpack_with_default(
         *,
         utf8_error: T_utf8_error = ...,
         guess_default: bool = ...,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 def load_msgpack_with_default(
@@ -1144,7 +1184,7 @@ def load_msgpack_with_default(
         *,
         utf8_error: T_utf8_error = 'replace',
         guess_default: bool = False,
-) -> Tuple[Any, List[ErrorInfo]]:
+) -> Tuple[Any, List[ErrorInfoDetail]]:
     """
     Decodes bytes, substituting defaults for fields that fail validation or have invalid unicode.
 
@@ -1175,7 +1215,9 @@ def load_msgpack_with_default(
         guess_default (bool): Defaults to False, see load_json_with_default for more info.
 
     Returns:
-        tuple[any, list[ErrorInfo]]: (result, errors) validated result and a list of collected errors
+        tuple[any, list[ErrorInfoDetail]]: (result, errors) validated result and a
+            list of collected errors. Each error is an `ErrorInfoDetail`, see
+            load_json_with_default for what its flags say.
             If validate failed and model (or any deeply nested field) can't be default constructed,
             (e.g. model has a required field) result would be NODEFAULT
             Note that it's function caller's duty to check if result is NODEFAULT,
@@ -1207,7 +1249,7 @@ def load_msgpack_with_default(
         # decoded once more just to raise the same error again
         error = failure
 
-    unicode_errors: List[ErrorInfo] = []
+    unicode_errors: List[ErrorInfoDetail] = []
     # The bytes every unicode rewrite replaced, so a `msgspec.Raw` field can be
     # filled with what the payload really had instead of the repaired string
     raw_spans = {}
@@ -1228,7 +1270,7 @@ def load_msgpack_with_default(
                 return result, errors
             data = _repair_msgpack_unicode(
                 data, error, attempt, utf8_error=utf8_error, spans=raw_spans)
-            unicode_errors.append(parse_msgspec_error(error))
+            unicode_errors.append(_collected_detail(parse_msgspec_error(error), True))
         elif isinstance(error, ValidationError):
             try:
                 raw_obj = decode_msgpack(data)
@@ -1240,7 +1282,7 @@ def load_msgpack_with_default(
                     return result, errors
                 data = _repair_msgpack_unicode(
                     data, nested, attempt, utf8_error=utf8_error, spans=raw_spans)
-                unicode_errors.append(parse_msgspec_error(nested))
+                unicode_errors.append(_collected_detail(parse_msgspec_error(nested), True))
             except DecodeError as nested:
                 result, errors = _handle_root_error(model, nested, guess_default=guess_default)
                 errors.extend(unicode_errors)
@@ -1279,7 +1321,7 @@ def load_msgpack_with_default(
 
     # Exhausted retries – shouldn't happen after the slow walker
     result = get_default(model, guess_default=guess_default, return_obj=True)
-    rejected = ErrorInfo(
+    rejected = ErrorInfoDetail(
         'Input rejected: failed to solve UnicodeDecodeError',
         type=ErrorType.INPUT_REJECTED, loc=())
     return result, unicode_errors + [rejected]
@@ -1336,7 +1378,7 @@ def convert_with_default(
         *,
         guess_default: bool = ...,
         **kwargs,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 @overload
@@ -1346,7 +1388,7 @@ def convert_with_default(
         *,
         guess_default: bool = ...,
         **kwargs,
-) -> Tuple[T, List[ErrorInfo]]: ...
+) -> Tuple[T, List[ErrorInfoDetail]]: ...
 
 
 def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwargs):
@@ -1382,8 +1424,8 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
             rules, so a value the caller's call accepted is not repaired away.
 
     Returns:
-        tuple[Any, List[ErrorInfo]]: (result, errors) validated result and a list
-            of collected errors. See load_json_with_default for the details.
+        tuple[Any, List[ErrorInfoDetail]]: (result, errors) validated result and a
+            list of collected errors. See load_json_with_default for the details.
     """
     _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
