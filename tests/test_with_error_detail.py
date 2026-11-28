@@ -63,11 +63,10 @@ TasksDefinition = Dict[str, Task]
 def assert_invariants(detail):
     """The three invariants of every delivered ErrorInfoDetail."""
     assert isinstance(detail, ErrorInfoDetail)
-    # A placeholder is only kept when it could not be resolved. The reverse does
-    # not hold: a dict key can literally be the string `...`.
-    assert detail.loc_resolved or _has_placeholder(detail.loc)
-    # The flag is authoritative: the data itself can hold `UNSET`, so
-    # `error_value is UNSET` no longer means "there was no value"
+    # A value can only be collected by walking the whole path. The other
+    # direction does not hold: a location that could not be verified is reported
+    # with `loc_resolved=False` even when it holds no placeholder text, so the
+    # flag must never be inferred from the segments.
     assert detail.error_value_resolved in (True, False)
     if not detail.error_value_resolved:
         assert detail.error_value is UNSET

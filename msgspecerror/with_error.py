@@ -67,9 +67,13 @@ def _missing_value(loc, index, keys, error_type=None):
             to None, read as "no such name"
 
     Returns:
-        tuple[list, Any] | NODEFAULT: (keys, `_NO_VALUE`) when the tail is literal
-            but holds no value, or the NODEFAULT sentinel when the tail still
-            holds a placeholder
+        tuple[list, Any, bool] | NODEFAULT: (keys, `_NO_VALUE`, resolved) when
+            the tail is literal but holds no value, or the NODEFAULT sentinel
+            when the tail still holds a placeholder. `resolved` says whether the
+            stop is one the message itself accounts for: a missing or unknown
+            field is reported by where it should have been, so a literal tail
+            there is the location. Any other error is about a value msgspec did
+            read, so a path that stops short did not reach it.
     """
     tail = loc[index:]
     last_offset = len(tail) - 1
@@ -85,7 +89,8 @@ def _missing_value(loc, index, keys, error_type=None):
         part_type = type(part)
         if part_type is not int and part_type is not str:
             return NODEFAULT
-    return keys + list(tail), _NO_VALUE
+    names_the_field = error_type is ErrorType.MISSING_FIELD or error_type is ErrorType.UNKNOWN_FIELD
+    return keys + list(tail), _NO_VALUE, names_the_field
 
 
 def _unresolved_detail(error):
@@ -160,9 +165,11 @@ def _resolve_loc(loc, data, model, options, error_type=None):
             "no such name": every `...` is then a placeholder
 
     Returns:
-        tuple[list, Any] | NODEFAULT: (keys, value) with every placeholder
-            replaced by the real key, or the NODEFAULT sentinel when a
-            placeholder can not be resolved
+        tuple[list, Any, bool] | NODEFAULT: (keys, value, resolved) with every
+            placeholder replaced by the real key, or the NODEFAULT sentinel
+            when a placeholder can not be resolved. The value is `_NO_VALUE`
+            when the path reached an entry that holds no value, and `resolved`
+            says whether the walk reached the end of the path.
     """
     keys = []
     obj = data
@@ -208,7 +215,7 @@ def _resolve_loc(loc, data, model, options, error_type=None):
                 return NODEFAULT
             keys.append(key)
             # The offending value is the key itself, not the value under it
-            return keys, key
+            return keys, key, True
 
         # The placeholders above return on their own, so only a segment that
         # names a field or a position reaches this point, and that is the one
@@ -286,7 +293,7 @@ def _resolve_loc(loc, data, model, options, error_type=None):
         # 5. The path does not match the model
         return NODEFAULT
 
-    return keys, value
+    return keys, value, True
 
 
 def resolve_error(error, data, model_or_decoder, **kwargs):
@@ -334,16 +341,22 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
         ErrorInfoDetail: `loc` with every `...` / `...key` replaced by the real
             key, `msg` / `type` / `ctx` unchanged, `error_value` holding the
             offending value, and the two flags describing what was achieved:
-            `loc_resolved` is True when the data was walked all the way, so
+            `loc_resolved` is True when the walk reached the end of the path, so
             `loc` points at one concrete entry, `error_value_resolved` is True
             when a value was collected. `error_value` is `UNSET` when there is
             none, so read the flag rather than comparing the value: the data
-            itself can hold `UNSET`. A `loc` that still holds a
-            placeholder or that does not match the data is left as it is, and
-            `loc_resolved` is then False; the one exception is an error that
-            already came out of a walk, whose flag is kept because that walk
-            knows whether its location is concrete and this one could not
+            itself can hold `UNSET`. A `loc` that still holds a placeholder,
+            that does not match the data, or that stops short of the end is
+            answered with `loc_resolved` False; the one exception is an error
+            that already came out of a walk, whose flag is kept because that
+            walk knows whether its location is concrete and this one could not
             confirm or deny it.
+
+            The flag is what the walk established, not a claim that msgspec
+            meant that entry. The path text is split without the model, so a
+            field name that holds `.` or `[` is cut in two; such a path either
+            stops short, which reports False, or lands on a field the cut
+            happens to name, which can not be told apart from a correct walk.
 
     Examples:
         class ItemInfo(Struct):
@@ -407,7 +420,7 @@ def _resolve_error_with(error, data, model, options):
     if resolved is NODEFAULT:
         return _unresolved_detail(error)
 
-    keys, value = resolved
+    keys, value, loc_resolved = resolved
     # `_NO_VALUE` is the walk's own "reached the entry, nothing to collect".
     # Every other value is the caller's, `UNSET` and `NODEFAULT` included: they
     # are values the data can hold, so the flag says whether one was collected
@@ -422,10 +435,11 @@ def _resolve_error_with(error, data, model, options):
     return ErrorInfoDetail(
         msg=error.msg, type=error.type, loc=tuple(keys), ctx=error.ctx,
         error_value=error_value,
-        # The walk consumed every placeholder, so the location points at one
-        # concrete entry. A dict key that happens to be the string `...` is a
-        # real key, it is not a placeholder left behind.
-        loc_resolved=True,
+        # The walk knows where it stopped: every segment it consumed names a
+        # concrete entry, and it says so only when it reached the end of the
+        # path. A dict key that happens to be the string `...` is a real key,
+        # not a placeholder left behind.
+        loc_resolved=loc_resolved,
         error_value_resolved=error_value_resolved,
     )
 

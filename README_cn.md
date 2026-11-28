@@ -69,7 +69,7 @@ print(error)
 #                 error_value_resolved=True)
 ```
 
-两个标记说明实际做到了哪一步：`loc_resolved` 表示 `loc` 是否指到了具体条目，`error_value_resolved` 表示是否取回了出错的值。解析不了时 `loc` 原样保留（仍带 `...` / `...key` 占位符）、`error_value` 为 `msgspec.UNSET`。
+两个标记说明实际做到了哪一步：`loc_resolved` 表示 `loc` 是否指到了具体条目，`error_value_resolved` 表示是否取回了出错的值。解析不了时 `loc` 原样保留（可能仍带 `...` / `...key` 占位符）、`error_value` 为 `msgspec.UNSET`。这个蕴含只有一个方向：`loc_resolved=True` 表示遍历走到了路径末尾，每一段都是可以直接寻址的名字或下标，而 `False` 只表示位置没有被确认。这个标记报告的是遍历自己确认了什么，而不是 msgspec 指的是哪个条目：字段名里带路径元字符（`item.name`、`[...]`、`...`、空名字）时，msgspec 会把名字原样写进消息，文本因此无法确定地切分。这类路径要么中途走不下去、报告 `False`，要么落到切分后恰好同名的一个字段上。
 
 `*_with_error_detail` 系列一共有 `convert_with_error_detail`, `load_json_with_error_detail`, `load_msgpack_with_error_detail` 三个函数。
 

@@ -69,7 +69,7 @@ print(error)
 #                 error_value_resolved=True)
 ```
 
-Two flags describe how far it actually got: `loc_resolved` says whether `loc` points at one concrete entry, `error_value_resolved` says whether the offending value was collected. When it cannot be resolved, `loc` is returned as it is (still holding the `...` / `...key` placeholder) and `error_value` is `msgspec.UNSET`.
+Two flags describe how far it actually got: `loc_resolved` says whether `loc` points at one concrete entry, `error_value_resolved` says whether the offending value was collected. When it cannot be resolved, `loc` is returned as it is (it may still hold the `...` / `...key` placeholder) and `error_value` is `msgspec.UNSET`. The implication only runs one way: `loc_resolved=True` means the walk reached the end of the path and every segment is a name or an index you can address, while `False` only means the location was not established. The flag reports what the walk established, not what msgspec meant: a field name holding a path metachar (`item.name`, `[...]`, `...`, an empty name) is written verbatim into the message, so the text cannot be split with certainty. Such a path either stops short, which reports `False`, or lands on a field the split happens to name.
 
 The `*_with_error_detail` family has three functions: `convert_with_error_detail`, `load_json_with_error_detail`, `load_msgpack_with_error_detail`.
 

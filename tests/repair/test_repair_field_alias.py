@@ -19,7 +19,7 @@ from typing import Dict
 
 import msgspec
 import pytest
-from msgspec import NODEFAULT, Struct, field
+from msgspec import NODEFAULT, UNSET, Struct, field
 from msgspec.msgpack import encode as msgpack_encode
 
 from msgspecerror import (
@@ -300,20 +300,31 @@ class TestNamesWithPathMetachars:
     A field name that holds a path metachar, with an invalid value under it.
 
     msgspec writes the name verbatim into the path, so `item.name` looks like two
-    names and `[...]` looks like a dict value. Only the model knows the name, and
-    the splitter does not have it, so these locations come out wrong and the
-    repair drops the surrounding entry.
+    names and `[...]` looks like a dict value. The splitter sees text only, so it
+    cannot tell a name from syntax, and the location it produces is not the one
+    msgspec meant.
 
-    The ordinary-name case is the control: it is the answer an odd name has to
-    match. The odd-name cases are marked `xfail` until the model-aware re-split
-    lands; `strict=True` turns a silent fix into a test failure that asks for the
-    marker to be removed.
+    Neither family can fix that yet, so what is checked here is that the flags do
+    not claim otherwise: the location is handed back as parsed, and `loc_resolved`
+    is False because the walk did not establish it as the failing entry.
+
+    The ordinary-name case is the control: it is what a correct parse looks like.
     """
 
-    @pytest.mark.parametrize('model, key, expected_loc', [
+    CONTROL = [
         (PlainValue, 'y', ('k', 'y')),
         (EmptyValue, '', ('k', '')),
-    ])
+    ]
+
+    METACHAR = [
+        (DotsValue, '...'),
+        (DotsKeyValue, '...key'),
+        (BracketValue, '[...]'),
+        (ItemNameValue, 'item.name'),
+        (ItemIndexValue, 'item[0]'),
+    ]
+
+    @pytest.mark.parametrize('model, key, expected_loc', CONTROL)
     def test_the_control_names_keep_the_entry(self, model, key, expected_loc):
         payload = msgspec.json.encode({'k': {key: 'bad'}})
         detail = load_json_with_error_detail(payload, Dict[str, model])[1]
@@ -325,19 +336,23 @@ class TestNamesWithPathMetachars:
         assert result == {'k': model(x=0)}
         assert [e.loc for e in errors] == [expected_loc]
 
-    @pytest.mark.parametrize('model, key, expected_loc', [
-        (DotsValue, '...', ('k', '...')),
-        (DotsKeyValue, '...key', ('k', '...key')),
-        (BracketValue, '[...]', ('k', '[...]')),
-        (ItemNameValue, 'item.name', ('k', 'item.name')),
-        (ItemIndexValue, 'item[0]', ('k', 'item[0]')),
-    ])
-    @pytest.mark.xfail(strict=True, reason='the splitter cuts the name on a path metachar')
-    def test_a_metachar_name_keeps_the_entry(self, model, key, expected_loc):
+    @pytest.mark.parametrize('model, key', METACHAR)
+    def test_a_metachar_name_is_not_claimed_as_resolved(self, model, key):
+        """The location is the parse of the text, and the flags say so honestly."""
         payload = msgspec.json.encode({'k': {key: 'bad'}})
         detail = load_json_with_error_detail(payload, Dict[str, model])[1]
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+        assert detail.error_value is UNSET
+
+    @pytest.mark.parametrize('model, key', METACHAR)
+    @pytest.mark.xfail(strict=True, reason='neither family walks a name that holds a metachar')
+    def test_a_metachar_name_keeps_the_entry(self, model, key):
+        payload = msgspec.json.encode({'k': {key: 'bad'}})
+        expected_loc = ('k', key)
+
+        detail = load_json_with_error_detail(payload, Dict[str, model])[1]
         assert detail.loc == expected_loc
-        assert detail.error_value_resolved is True
 
         result, errors = load_json_with_default(payload, Dict[str, model])
         assert result == {'k': model(x=0)}
