@@ -2,6 +2,11 @@ KEY_at = ' - at `$'
 KEY_at_key_in = ' - at `key` in `$'
 KEY_at_check = '- at `$'
 
+# A body name closes right before the path separator, and the separator a
+# name-carrying message reports a field at is always the plain one: a key
+# separator belongs to an error about a dict key, which carries no name
+KEY_at_wrapped = '`' + KEY_at
+
 
 class _DictValueMarker:
     """
@@ -191,12 +196,64 @@ def get_error_path(error):
     return _render_loc(_get_error_path_marked(error))
 
 
+def _split_body_name(body):
+    """
+    Split a message body into its wrapped name and the path that follows it
+
+    msgspec writes the name of a missing or an unknown field between backticks,
+    and the closing backtick is followed by the path separator or ends the
+    message. The name may spell the separator itself, so the text before a
+    separator is only the name when it is wrapped: a name holding
+    `` - at `$ `` would otherwise be cut in two and its tail read as a path.
+
+    The common case costs one `partition`: a name that does not hold a backtick
+    right before the separator leaves the wrapped name in front of the first
+    one. Such a backtick is the closing one itself, so a name that does hold one
+    is settled by looking for the closing pattern instead of walking the text.
+
+    Only the plain separator closes a name. A name-carrying message reports a
+    field of an object, and msgspec spells that path at the plain separator: the
+    key separator belongs to an error about a dict key, which carries no name.
+
+    A body that carries no wrapping at all is split at the separator, so the
+    caller always gets a name and a path and never has to look for either.
+
+    Args:
+        body (str): Message text after the `Object missing ...` / `Object
+            contains ...` prefix
+
+    Returns:
+        tuple[str, str]: (name, path text) with the name unwrapped and the
+            separator removed, the path text being '' when the message carries
+            no path
+    """
+    left, sep, right = body.partition(KEY_at)
+    if not body.startswith('`'):
+        # No wrapping: a message this package did not write, and the name is
+        # what stands before the path separator
+        return left, right
+    if sep and len(left) >= 2 and left.endswith('`'):
+        # The name does not spell the separator, so the first split already
+        # leaves the wrapped name in front of it
+        return left[1:-1], right
+    # The name spells the separator, so the split above settles nothing: the
+    # closing backtick is the first one the separator follows
+    close = body.find(KEY_at_wrapped, 1)
+    if close >= 0:
+        return body[1:close], body[close + len(KEY_at_wrapped):]
+    if len(body) >= 2 and body.endswith('`'):
+        # A whole body wrapped, no path after it
+        return body[1:-1], ''
+    # No closing backtick either: a message this package did not write
+    return left, right
+
+
 def _get_error_path_marked(error):
     """
     Parse the path of an error message, keeping the placeholders apart.
 
     The segments are the same `_path_split()` produces, except that a dict value
-    and a dict key placeholder are the markers instead of the text `...` / 
+    and a dict key placeholder are the markers instead of the text `...` /
     `...key`. A field that is named `...` or `...key` is written into the message
     body by msgspec, so it comes back as a plain segment and can not be confused
     with a placeholder by a walker again.
@@ -212,18 +269,14 @@ def _get_error_path_marked(error):
     """
     # Object contains unknown field `RepairThresho` ld1` - at `$.opsi`
     # Object missing required field `id`
-    if error.startswith('Object missing required field ') or error.startswith('Object contains unknown field '):
-        left, sep, right = error[30:].partition(KEY_at)
-        if sep:
-            field = left
-            error = right
-            if len(field) >= 2 and field.startswith('`') and field.endswith('`'):
-                field = field[1:-1]
-        else:
+    names_field = error.startswith('Object missing required field ') \
+        or error.startswith('Object contains unknown field ')
+    if names_field:
+        # The name is written between backticks, and the wrapping is what
+        # delimits it; the text after it is the path the field is reported at
+        field, error = _split_body_name(error[30:])
+        if not error:
             # No path suffix: the field name is the entire path
-            field = left
-            if len(field) >= 2 and field.startswith('`') and field.endswith('`'):
-                field = field[1:-1]
             return (field,)
         is_dict_key = False
     else:
@@ -260,13 +313,12 @@ def _get_error_path_marked(error):
             error = right
 
     # pydantic style that tells you ('custom_field', 'id') is missing
-    if field:
-        path = list(_path_split(error))
-        path.append(field)
-        return tuple(path)
-    elif is_dict_key:
+    if names_field:
+        # The name is the trailing segment whatever it spells, an empty name
+        # included: it is written by the wrapper, not read from the text
+        return tuple(_path_split(error)) + (field,)
+    if is_dict_key:
         path = list(_path_split(error))
         path.append(_DICT_KEY)
         return tuple(path)
-    else:
-        return tuple(_path_split(error))
+    return tuple(_path_split(error))
