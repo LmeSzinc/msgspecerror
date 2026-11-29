@@ -15,6 +15,8 @@ in two is put back together before anything is written.
 The ordinary names are the control: a name the split reads correctly repairs the
 same way as any other.
 """
+from typing import Dict, List, Union
+
 import msgspec
 import pytest
 from msgspec import NODEFAULT, Struct, field
@@ -93,7 +95,7 @@ class TestTheValueUnderTheName:
     def test_inside_a_dict_entry(self, name):
         Model = model_with_name(name)
         payload = msgspec.json.encode({'k': {name: 'bad', 'keep': 'important'}})
-        result, errors = load_json_with_default(payload, dict[str, Model])
+        result, errors = load_json_with_default(payload, Dict[str, Model])
         assert result == {'k': Model(x=0, keep='important')}
         assert [e.loc for e in errors] == [('k', name)]
         assert errors[0].loc_resolved is True
@@ -102,7 +104,7 @@ class TestTheValueUnderTheName:
     def test_inside_a_list_item(self, name):
         Model = model_with_name(name)
         payload = msgspec.json.encode([{name: 'bad', 'keep': 'important'}])
-        result, errors = load_json_with_default(payload, list[Model])
+        result, errors = load_json_with_default(payload, List[Model])
         assert result == [Model(x=0, keep='important')]
         assert [e.loc for e in errors] == [(0, name)]
         assert errors[0].loc_resolved is True
@@ -155,7 +157,7 @@ class TestNamesInTheMessageBody:
             keep: str = 'default'
 
         payload = msgspec.json.encode({'k': {name: 1, 'keep': 'important'}})
-        result, errors = load_json_with_default(payload, dict[str, Strict])
+        result, errors = load_json_with_default(payload, Dict[str, Strict])
         assert result == {'k': Strict(keep='important')}
         assert [e.loc for e in errors] == [('k', name)]
         assert errors[0].loc_resolved is True
@@ -165,7 +167,7 @@ class TestNamesInTheMessageBody:
         """A required field has no default, so the entry it belongs to goes."""
         Model = model_with_name(name, default=None)
         payload = msgspec.json.encode({'k': {}})
-        result, errors = load_json_with_default(payload, dict[str, Model])
+        result, errors = load_json_with_default(payload, Dict[str, Model])
         assert result == {}
         assert [e.loc for e in errors] == [('k', name)]
         assert errors[0].loc_resolved is True
@@ -198,7 +200,7 @@ class TestDeclaredByAUnion:
             keep: str = 'default'
 
         class Holder(Struct):
-            v: Dotted | Plain = field(default_factory=Plain)
+            v: Union[Dotted, Plain] = field(default_factory=Plain)
 
         payload = msgspec.json.encode(
             {'v': {'kind': 'dotted', name: 'bad', 'keep': 'important'}})

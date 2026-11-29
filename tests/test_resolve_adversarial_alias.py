@@ -23,6 +23,8 @@ Two names can also spell the same text: `a.b` and `a.b.c` both start the text of
 answer "not resolved" rather than pick one. An ordinary name is the control: the
 walk must treat a name it can not confuse exactly the same way.
 """
+from typing import Dict, List, Union
+
 import msgspec
 import pytest
 from msgspec import Struct, field
@@ -88,7 +90,7 @@ class TestTheValueUnderTheName:
         """A dict value is a placeholder, the name after it is still a name."""
         Model = model_with_name(name)
         payload = msgspec.json.encode({'k': {name: 'bad'}})
-        detail = load_json_with_error_detail(payload, dict[str, Model])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, Model])[1]
         assert detail.loc == ('k', name)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
@@ -98,7 +100,7 @@ class TestTheValueUnderTheName:
         """A position is written as `[i]`, a name that spells one is not one."""
         Model = model_with_name(name)
         payload = msgspec.json.encode([{name: 'bad'}])
-        detail = load_json_with_error_detail(payload, list[Model])[1]
+        detail = load_json_with_error_detail(payload, List[Model])[1]
         assert detail.loc == (0, name)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
@@ -108,7 +110,7 @@ class TestTheValueUnderTheName:
         """Every level of the text is read against its own model."""
         Model = model_with_name(name)
         payload = msgspec.json.encode({'a': {'b': {name: 'bad'}}})
-        detail = load_json_with_error_detail(payload, dict[str, dict[str, Model]])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, Dict[str, Model]])[1]
         assert detail.loc == ('a', 'b', name)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
@@ -138,7 +140,7 @@ class TestNamesInTheMessageBody:
     def test_missing_field(self, name):
         Model = model_with_name(name, default=None)
         payload = msgspec.json.encode({'k': {}})
-        detail = load_json_with_error_detail(payload, dict[str, Model])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, Model])[1]
         assert detail.type is ErrorType.MISSING_FIELD
         assert detail.loc == ('k', name)
         assert detail.loc_resolved is True
@@ -151,7 +153,7 @@ class TestNamesInTheMessageBody:
             keep: str = 'default'
 
         payload = msgspec.json.encode({'k': {name: 1}})
-        detail = load_json_with_error_detail(payload, dict[str, Strict])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, Strict])[1]
         assert detail.type is ErrorType.UNKNOWN_FIELD
         assert detail.loc == ('k', name)
         assert detail.loc_resolved is True
@@ -192,14 +194,14 @@ class TestPlaceholderLookalikes:
         """`$[...].[...]` is a dict value and a field called `[...]`, in order."""
         Model = model_with_name('[...]')
         payload = msgspec.json.encode({'k': {'[...]': 'bad'}})
-        detail = load_json_with_error_detail(payload, dict[str, Model])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, Model])[1]
         assert detail.loc == ('k', '[...]')
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
 
     def test_a_real_key_named_dots(self):
         """The same text as a dict key is a key, and the walk collects its value."""
-        detail = load_json_with_error_detail(b'{"...": "bad"}', dict[str, int])[1]
+        detail = load_json_with_error_detail(b'{"...": "bad"}', Dict[str, int])[1]
         assert detail.loc == ('...',)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
@@ -217,7 +219,7 @@ class TestDeclaredByAUnion:
             x: int = 0
 
         class Holder(Struct):
-            v: Dotted | Plain = field(default_factory=Plain)
+            v: Union[Dotted, Plain] = field(default_factory=Plain)
 
         payload = msgspec.json.encode({'v': {'kind': 'dotted', name: 'bad'}})
         detail = load_json_with_error_detail(payload, Holder)[1]
@@ -234,7 +236,7 @@ class TestDeclaredByAUnion:
             x: int = 0
 
         payload = msgspec.json.encode({'kind': 'dotted', name: 'bad'})
-        detail = load_json_with_error_detail(payload, Dotted | Plain)[1]
+        detail = load_json_with_error_detail(payload, Union[Dotted, Plain])[1]
         assert detail.loc == (name,)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
@@ -320,7 +322,7 @@ class TestOrdinaryName:
     ], ids=['plain', 'hyphen', 'backtick'])
     def test_a_plain_name_behaves_the_same(self, model, key):
         payload = msgspec.json.encode({'k': {key: 'bad'}})
-        detail = load_json_with_error_detail(payload, dict[str, model])[1]
+        detail = load_json_with_error_detail(payload, Dict[str, model])[1]
         assert detail.loc == ('k', key)
         assert detail.loc_resolved is True
         assert detail.error_value == 'bad'
