@@ -7,8 +7,8 @@ like two segments, `[...]` is one name that looks like a dict placeholder. The
 blind split reads the text without a model, so it cuts such a name apart.
 
 This module answers one question: given the path text of the current level and
-the names that may stand there, which of them does the text spell? It reads the
-text only:
+the names that may stand there, which of them does the text spell? `iter_sub_loc()`
+reads the text only:
 
 - it never imports a model, a typehint or the data
 - it never decides which reading is the right one
@@ -17,8 +17,17 @@ A caller that wants a segment the blind split can not produce asks here, gets
 every name the text starts with together with the text left after it, and tries
 them against the data it holds. The caller walks one level at a time, so it keeps
 the location it has read itself: this module is told the current level only, and
-never has to know how the levels before it were spelled.
+never has to know how the levels before it were spelled. What is left after a
+name is the text of the levels below, and it is split the way a whole path is.
+
+`read_alias_name()` is that asking, done for a caller that holds the model of the
+level: it collects the names the model declares, reads the text against them, and
+hands back the one reading the data confirms.
 """
+from typing import Union
+
+from .parse_model import get_field_names
+from .parse_type import is_struct_like, origin_args, unwrap_typehint
 
 
 def iter_sub_loc(text, names):
@@ -52,7 +61,8 @@ def iter_sub_loc(text, names):
         names (tuple[str]): Names that may stand at this level
 
     Yields:
-        tuple[str, str]: The name, and the text that follows it
+        tuple[str, str]: The name, and the text of the level below, read as the
+            text after the name
     """
     for name in names:
         if '.' not in name and '[' not in name:
@@ -60,3 +70,71 @@ def iter_sub_loc(text, names):
         head = '.' + name
         if text.startswith(head):
             yield name, text[len(head):]
+
+
+def read_alias_name(text, model_origin, model_args, obj, by_attribute=False):
+    """
+    Ask the path text which declared field name it spells at one level
+
+    msgspec writes a field into a path by its encode name, whole, so a name that
+    holds `.` or `[` is written as text that reads like structure and the blind
+    split cuts it apart. The text of the level is asked instead: every name the
+    model declares is matched against it as a whole name, and the data says which
+    of them is an entry the level reads through.
+
+    A path names no member of a union, so every member that is read by name
+    contributes its fields. The data then settles the level, because a name it
+    holds no entry for is not what the message meant: that field would be
+    reported as missing, not as this error.
+
+    Args:
+        text (str): Path text of the current level, the `.` in front of a name
+            included
+        model_origin (Any): Origin of the typehint of the level
+        model_args (tuple | None): Args of that typehint, None for a bare type
+        obj (Any): Raw data at the level
+        by_attribute (bool): False by default, the level is read by key. True for
+            a source object, whose fields are read by attribute name
+
+    Returns:
+        tuple[str, str] | None: The name the text spells and the text of the
+            levels below it, or None when the text spells no declared name, or
+            several the data holds at once. A path is text: nothing in it says
+            which of two names msgspec wrote, and picking one would be a guess
+    """
+    if model_origin is Union:
+        sources = []
+        pending = list(model_args or ())
+        while pending:
+            member_origin, member_args = origin_args(unwrap_typehint(pending.pop(0)))
+            if member_origin is Union:
+                # An `Annotated` union keeps its members nested
+                pending[:0] = member_args
+                continue
+            member_kind = is_struct_like(member_origin, unwrap=False)
+            if member_kind:
+                sources.append((member_origin, member_kind))
+    else:
+        model_kind = is_struct_like(model_origin, unwrap=False)
+        if not model_kind:
+            return None
+        sources = [(model_origin, model_kind)]
+    names = []
+    for source_origin, source_kind in sources:
+        try:
+            names.extend(get_field_names(
+                source_origin, known_struct_type=source_kind, unwrap=False))
+        except AttributeError:
+            pass
+    if not names:
+        return None
+    # One name may be declared by several members, and a name read twice is not
+    # two readings
+    names = dict.fromkeys(names)
+    if by_attribute:
+        readings = [reading for reading in iter_sub_loc(text, names) if hasattr(obj, reading[0])]
+    else:
+        readings = [reading for reading in iter_sub_loc(text, names) if reading[0] in obj]
+    if len(readings) != 1:
+        return None
+    return readings[0]

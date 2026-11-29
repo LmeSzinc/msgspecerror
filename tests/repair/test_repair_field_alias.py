@@ -19,7 +19,7 @@ from typing import Dict, List
 
 import msgspec
 import pytest
-from msgspec import NODEFAULT, UNSET, Struct, field
+from msgspec import NODEFAULT, Struct, field
 from msgspec.msgpack import encode as msgpack_encode
 
 from msgspecerror import (
@@ -300,13 +300,11 @@ class TestNamesWithPathMetachars:
     cannot tell a name from syntax, and the location it produces is not the one
     msgspec meant.
 
-    Neither family can fix that yet, so what is checked here is that the flags do
-    not claim otherwise: the location is handed back as parsed, and `loc_resolved`
-    is False because the walk did not establish it as the failing entry.
+    The walk reads such a name from the message text against the names the model
+    declares, so both families reach the offending entry.
 
     The ordinary-name case is the control: it is what a correct parse looks like.
     """
-
     CONTROL = [
         (PlainValue, 'y', ('k', 'y')),
         (EmptyValue, '', ('k', '')),
@@ -333,22 +331,19 @@ class TestNamesWithPathMetachars:
         assert [e.loc for e in errors] == [expected_loc]
 
     @pytest.mark.parametrize('model, key', METACHAR)
-    def test_a_metachar_name_is_not_claimed_as_resolved(self, model, key):
-        """The location is the parse of the text, and the flags say so honestly."""
+    def test_a_metachar_name_reaches_the_entry(self, model, key):
+        """The text spells the name, so the walk reaches the offending value."""
         payload = msgspec.json.encode({'k': {key: 'bad'}})
         detail = load_json_with_error_detail(payload, Dict[str, model])[1]
-        assert detail.loc_resolved is False
-        assert detail.error_value_resolved is False
-        assert detail.error_value is UNSET
+        assert detail.loc == ('k', key)
+        assert detail.loc_resolved is True
+        assert detail.error_value_resolved is True
+        assert detail.error_value == 'bad'
 
     @pytest.mark.parametrize('model, key', METACHAR)
-    @pytest.mark.xfail(strict=True, reason='neither family walks a name that holds a metachar')
     def test_a_metachar_name_keeps_the_entry(self, model, key):
         payload = msgspec.json.encode({'k': {key: 'bad'}})
         expected_loc = ('k', key)
-
-        detail = load_json_with_error_detail(payload, Dict[str, model])[1]
-        assert detail.loc == expected_loc
 
         result, errors = load_json_with_default(payload, Dict[str, model])
         assert result == {'k': model(x=0)}

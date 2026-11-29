@@ -3,7 +3,7 @@ from typing import Dict, Final, Generic, List, NewType, Optional, Set, Tuple, Ty
 
 import msgspec
 import pytest
-from msgspec import NODEFAULT, UNSET, Struct, ValidationError, convert
+from msgspec import NODEFAULT, UNSET, Struct, ValidationError, convert, field
 from typing_extensions import Annotated
 
 from msgspecerror import (
@@ -71,6 +71,87 @@ class Renamed(Struct, rename='camel'):
 
 class RenamedOuter(Struct):
     inner: Renamed
+
+
+class ItemNameValue(Struct):
+    x: int = field(name='item.name', default=0)
+
+
+class ItemIndexValue(Struct):
+    x: int = field(name='item[0]', default=0)
+
+
+class DotsValue(Struct):
+    x: int = field(name='...', default=0)
+
+
+class DotsKeyValue(Struct):
+    x: int = field(name='...key', default=0)
+
+
+class BracketValue(Struct):
+    x: int = field(name='[...]', default=0)
+
+
+class DottedInner(Struct):
+    x: int = field(name='c.d', default=0)
+
+
+class DottedOuter(Struct):
+    inner: DottedInner = field(name='a.b', default_factory=DottedInner)
+
+
+class DottedLeaf(Struct):
+    x: int = field(name='e.f', default=0)
+
+
+class DottedMid(Struct):
+    leaf: DottedLeaf = field(name='c.d', default_factory=DottedLeaf)
+
+
+class DottedTop(Struct):
+    mid: DottedMid = field(name='a.b', default_factory=DottedMid)
+
+
+class DottedStrict(Struct, forbid_unknown_fields=True):
+    keep: str = 'default'
+
+
+class DottedStrictOuter(Struct):
+    inner: DottedStrict = field(name='a.b', default_factory=DottedStrict)
+
+
+class DottedRequired(Struct):
+    x: int = field(name='c.d')
+
+
+class DottedRequiredOuter(Struct):
+    inner: DottedRequired = field(name='a.b')
+
+
+class AmbiguousInner(Struct):
+    c: int = 0
+
+
+class AmbiguousName(Struct):
+    """Two declared names, one spelling the other plus a segment."""
+
+    x: AmbiguousInner = field(name='a.b', default_factory=AmbiguousInner)
+    y: int = field(name='a.b.c', default=0)
+
+
+class UnionDottedMember(Struct, tag='dotted', tag_field='kind'):
+    x: int = field(name='a.b')
+
+
+class UnionPlainMember(Struct, tag='plain', tag_field='kind'):
+    x: int = 0
+
+
+class UnionName(Struct):
+    """A union whose member declares a name that spells two segments."""
+
+    v: Union[UnionDottedMember, UnionPlainMember]
 
 
 def resolve(model, data):
@@ -481,62 +562,60 @@ class TestInputContract:
 
 
 class TestMarkOnce:
-    """A location is marked in one pass, and a caller's message is never read."""
+    """A message is parsed once, whoever asks for its path."""
 
-    def _count_parses(self, monkeypatch):
-        import msgspecerror.parse_error as parse_error_mod
-
+    def _count_parses(self, monkeypatch, module):
         calls = []
-        real = parse_error_mod._get_error_path_marked
+        real = module._parse_error_path
 
         def counting(msg):
             calls.append(msg)
             return real(msg)
 
-        monkeypatch.setattr(parse_error_mod, '_get_error_path_marked', counting)
+        monkeypatch.setattr(module, '_parse_error_path', counting)
         return calls
 
-    def test_a_failed_walk_does_not_read_the_message(self, monkeypatch):
-        """The text rule decides, so a walk that gives up has nothing to parse."""
-        calls = self._count_parses(monkeypatch)
-        error = ErrorInfo(
-            msg='Expected `int`, got `str` - at `$[...]`',
-            type=ErrorType.TYPE_MISMATCH, loc=('...',))
+    def test_a_message_is_read_once(self, monkeypatch):
+        """The location and the path text come from one parse of the message."""
+        import msgspecerror.parse_error as parse_error_mod
 
-        # The data is a list, not a mapping, so the walk gives up at the first
-        # segment and the detail keeps the placeholder it could not resolve
-        detail = resolve_error(error, ['x'], Dict[str, int])
+        calls = self._count_parses(monkeypatch, parse_error_mod)
+        msg = 'Expected `int`, got `str` - at `$.a`'
 
-        assert detail.loc == ('...',)
-        assert error.msg not in calls
+        resolve_error(msg, {'a': 1}, Dict[str, int])
 
-    def test_a_resolved_walk_does_not_read_the_message(self, monkeypatch):
-        """A caller's own location is marked from its text, not from the msg."""
-        calls = self._count_parses(monkeypatch)
-        error = ErrorInfo(
-            msg='Expected `int`, got `str` - at `$[...]`',
-            type=ErrorType.TYPE_MISMATCH, loc=('...',))
+        assert calls.count(msg) == 1
+
+    def test_a_caller_error_is_read_once_for_its_text(self, monkeypatch):
+        """An `ErrorInfo` carries no text, so its message is read for one."""
+        import msgspecerror.with_error as we
+
+        calls = self._count_parses(monkeypatch, we)
+        msg = 'Expected `int`, got `str` - at `$[...]`'
+        error = ErrorInfo(msg=msg, type=ErrorType.TYPE_MISMATCH, loc=('...',))
 
         detail = resolve_error(error, {'k': 'x'}, Dict[str, int])
 
         assert detail.loc == ('k',)
         assert detail.error_value == 'x'
-        # Only the probe of the failing entry parses a message, and that is its
-        # own, never the one the caller handed over
-        assert error.msg not in calls
+        assert calls.count(msg) == 1
 
-    def test_a_marked_error_is_not_tokenized_again(self, monkeypatch):
-        """An error that already carries markers is walked as it is."""
-        import msgspecerror.parse_error as parse_error_mod
+    def test_the_text_of_another_path_is_not_used(self):
+        """A hand-built location and its message may describe different paths.
 
-        error = parse_error_mod._parse_msgspec_error_marked(
-            'Expected `int`, got `str` - at `$[...]`')
-        calls = self._count_parses(monkeypatch)
+        Reading the name `a.b` out of the message here would resolve the path
+        to an entry the message never named, so a text that does not spell the
+        location handed over is dropped.
+        """
+        error = ErrorInfo(
+            msg='Expected `int`, got `str` - at `$.a.b.c.d`',
+            type=ErrorType.TYPE_MISMATCH, loc=('a.b', 'x'))
 
-        detail = resolve_error(error, {'k': 'x'}, Dict[str, int])
+        detail = resolve_error(error, {'a.b': {'c.d': 'bad'}}, DottedOuter)
 
-        assert detail.loc == ('k',)
-        assert error.msg not in calls
+        assert detail.loc == ('a.b', 'x')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
 
     def test_no_marker_is_written_for_a_field_named_like_one(self):
         """A missing field named `...` keeps its name through the walk."""
@@ -645,6 +724,87 @@ class TestResolveRenamedField:
         detail = resolve(RenamedOuter, {'inner': {'someField': 'bad'}})
         assert detail.loc == ('inner', 'someField')
         assert detail.error_value == 'bad'
+
+
+class TestResolveNameHoldingPathSyntax:
+    """A field name that spells the path syntax is read from the message text.
+
+    The location is split without a model, so `item.name` comes back as two
+    segments. The walk hands the text and the names the model declares to the
+    path parser, which says which of them the text spells, and the reading is
+    then walked against the data. Nothing here asks the model to validate: a
+    reading either names an entry the walk can stand in or it is dropped.
+    """
+
+    def test_a_name_holding_a_dot_is_one_segment(self):
+        detail = resolve(Dict[str, ItemNameValue], {'k': {'item.name': 'bad'}})
+        assert detail.loc == ('k', 'item.name')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_name_holding_an_index_is_one_segment(self):
+        detail = resolve(Dict[str, ItemIndexValue], {'k': {'item[0]': 'bad'}})
+        assert detail.loc == ('k', 'item[0]')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_name_equal_to_the_placeholder_text(self):
+        detail = resolve(Dict[str, DotsValue], {'k': {'...': 'bad'}})
+        assert detail.loc == ('k', '...')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_name_equal_to_the_key_placeholder_text(self):
+        detail = resolve(Dict[str, DotsKeyValue], {'k': {'...key': 'bad'}})
+        assert detail.loc == ('k', '...key')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_name_equal_to_a_bracket_name(self):
+        detail = resolve(Dict[str, BracketValue], {'k': {'[...]': 'bad'}})
+        assert detail.loc == ('k', '[...]')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_two_levels_of_such_names(self):
+        detail = resolve(DottedOuter, {'a.b': {'c.d': 'bad'}})
+        assert detail.loc == ('a.b', 'c.d')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_three_levels_of_such_names(self):
+        detail = resolve(DottedTop, {'a.b': {'c.d': {'e.f': 'bad'}}})
+        assert detail.loc == ('a.b', 'c.d', 'e.f')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_missing_field_under_such_a_name(self):
+        detail = resolve(DottedRequiredOuter, {'a.b': {}})
+        assert detail.type is ErrorType.MISSING_FIELD
+        assert detail.loc == ('a.b', 'c.d')
+
+    def test_an_unknown_field_under_such_a_name(self):
+        detail = resolve(DottedStrictOuter, {'a.b': {'keep': 'v', 'extra': 1}})
+        assert detail.type is ErrorType.UNKNOWN_FIELD
+        assert detail.loc == ('a.b', 'extra')
+
+    def test_a_name_declared_by_a_union_member(self):
+        """A path names no union member, so the level reads every member."""
+        detail = resolve(UnionName, {'v': {'kind': 'dotted', 'a.b': 'bad'}})
+        assert detail.loc == ('v', 'a.b')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'bad'
+
+    def test_a_plain_path_is_still_walked(self):
+        detail = resolve(Box, {'inner': {'a': 'bad'}})
+        assert detail.loc == ('inner', 'a')
+        assert detail.loc_resolved is True
+
+    def test_two_readings_are_not_claimed(self):
+        """Both `a.b` and `a.b.c` are declared and held, so the text alone can
+        not say which one msgspec meant."""
+        detail = resolve(AmbiguousName, {'a.b': {'c': 'bad'}, 'a.b.c': 'bad'})
+        assert detail.loc_resolved is False
 
 
 class TestDeliveryInvariants:

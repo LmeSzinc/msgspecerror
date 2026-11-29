@@ -35,24 +35,33 @@ from msgspecerror.repair import _handle_obj_repair, _repair_once, load_json_with
 
 def corrupt_loc(real_parse, loc):
     """
-    A `_parse_msgspec_error_marked` that reports `loc` whatever msgspec said.
+    A parser that reports `loc` for whatever path msgspec wrote.
 
     Only the location is corrupted: the type and the context stay the ones the
     real parser derived from the message, so the error is the one msgspec would
-    have produced with a different path.
+    have produced with a different path. The path text is dropped with it, the
+    one that was parsed spells the location that is replaced here.
+
+    A parser that hands the text over as well is answered in the same shape, so
+    both `_parse_msgspec_error_marked()` and `_parse_msgspec_error_with_path()`
+    can be wrapped.
 
     Args:
         real_parse (callable): The parser being wrapped
         loc (Any): Location to report instead of the parsed one
 
     Returns:
-        callable: The replacement parser
+        callable: The replacement parser, answering what the real one answers
     """
 
     def parse(error):
-        info = real_parse(error)
-        info.loc = loc
-        return info
+        result = real_parse(error)
+        if type(result) is tuple:
+            info, _ = result
+            info.loc = loc
+            return info, ''
+        result.loc = loc
+        return result
 
     return parse
 
@@ -532,8 +541,8 @@ class TestUnusableLocationOnDetailFamily:
     @pytest.mark.parametrize('entry,call', ENTRY_POINTS, ids=[name for name, _ in ENTRY_POINTS])
     def test_the_location_is_the_one_the_parser_reported(self, monkeypatch, entry, call, name, loc):
         monkeypatch.setattr(
-            we, '_parse_msgspec_error_marked',
-            corrupt_loc(we._parse_msgspec_error_marked, loc))
+            we, '_parse_msgspec_error_with_path',
+            corrupt_loc(we._parse_msgspec_error_with_path, loc))
 
         obj, detail = call()
 
@@ -570,8 +579,8 @@ class TestTheRepairFamilyReadsTheParsedLocation:
     def test_falls_back_to_the_root_default(self, monkeypatch, entry, call, name, loc):
         """An entry the walk can not name is not repaired, the document is."""
         monkeypatch.setattr(
-            repair_mod, '_parse_msgspec_error_marked',
-            corrupt_loc(repair_mod._parse_msgspec_error_marked, loc))
+            repair_mod, '_parse_msgspec_error_with_path',
+            corrupt_loc(repair_mod._parse_msgspec_error_with_path, loc))
 
         result, errors = call()
 

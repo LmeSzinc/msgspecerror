@@ -25,14 +25,17 @@ from .locate import (
 )
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
-    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, _render_error,
-    parse_msgspec_error
+    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path,
+    _render_error, parse_msgspec_error
 )
 from .parse_model import get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
-from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
+from .parse_path import (
+    _DICT_KEY, _DICT_VALUE, _parse_error_path, _path_split, _peel_text, _render_loc
+)
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 from .repair import _resolve_union_member
+from .resolve_loc import read_alias_name
 
 T = TypeVar('T')
 
@@ -59,7 +62,7 @@ _NO_VALUE = object()
 _LOCATION_CONFLICT = object()
 
 
-def _missing_value(loc, index, keys, error_type=None):
+def _missing_value(tail, keys, error_type=None):
     """
     Result of a path that can not be walked any deeper.
 
@@ -67,8 +70,8 @@ def _missing_value(loc, index, keys, error_type=None):
     gets a complete location. A remaining placeholder can not be resolved.
 
     Args:
-        loc (tuple): Full error location, a dict placeholder is a marker
-        index (int): Index of the segment that could not be walked
+        tail (list): The segment that could not be walked and every segment
+            after it
         keys (list): Segments resolved so far
         error_type (ErrorType): Error type, used only to tell whether the message
             accounts for a path that stops short. Defaults to None, read as "no
@@ -83,7 +86,6 @@ def _missing_value(loc, index, keys, error_type=None):
             the location. Any other error is about a value msgspec did read, so
             a path that stops short did not reach it.
     """
-    tail = loc[index:]
     for part in tail:
         # A placeholder the walk could not resolve is no location either: the
         # caller would read the marker as a key. A tail that is not made of
@@ -244,9 +246,60 @@ def _unresolved_detail(error, loc):
         loc_resolved=loc_resolved)
 
 
-def _resolve_loc(loc, data, model, options, error_type=None):
+def _read_alias_level(text, part, obj, origin, args, options, error_type, is_last):
+    """
+    Read the declared name the path text spells for one segment
+
+    msgspec writes a field into a path by its encode name, whole, so a name that
+    holds `.` or `[` is written as text that reads like structure and the split
+    cuts it apart. A level that holds no entry for the segment is where that
+    shows: the text of the level is asked which declared name it spelled.
+
+    Only a segment the level holds no entry for is read this way. A segment the
+    level does hold is what the split made of it, and a segment a missing or an
+    unknown field error names is spelled in the message body, not in the path.
+
+    Args:
+        text (str): Path text of the current level, the `.` in front of a name
+            included
+        part (int | str | object): Segment the level was asked for
+        obj (Any): Raw data at the current level
+        origin (Any): Origin of the typehint of the level
+        args (tuple | None): Args of that typehint, None for a bare type
+        options (dict): Options of the equivalent `msgspec.convert` call
+        error_type (ErrorType): Type of the error being walked. Defaults to None,
+            read as "no such name"
+        is_last (bool): Whether the segment is the last of the location
+
+    Returns:
+        tuple[str, str] | None: The name the text spells and the text of the
+            levels below it, or None when the segment is not one the text cut
+    """
+    if not text or type(part) is not str:
+        return None
+    if is_last and (error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD):
+        # The name is written in the message body, so the path text does not
+        # spell it and nothing here can put it back together
+        return None
+    if _is_mapping(obj):
+        if part in obj:
+            # The level holds the segment as a key, so the split read it right
+            return None
+        return read_alias_name(text, origin, args, obj)
+    if not options.get('from_attributes') or hasattr(obj, part):
+        return None
+    return read_alias_name(text, origin, args, obj, by_attribute=True)
+
+
+def _resolve_loc(loc, data, model, options, error_type=None, text=''):
     """
     Resolve the placeholders of an error location against the raw data.
+
+    The walk goes one level at a time, and each level answers for itself: a
+    segment that does not land is judged right there, with the path text of that
+    level and the names its model declares. Nothing is held over to a later
+    iteration, and nothing is validated a second time: a name the text spells is
+    either an entry the model reads through, or it is dropped.
 
     Args:
         loc (tuple): Error location, a dict placeholder is a marker
@@ -257,6 +310,11 @@ def _resolve_loc(loc, data, model, options, error_type=None):
         error_type (ErrorType): Error type, used only to tell whether a path that
             stops short is one the message accounts for. Defaults to None, read
             as "no such name"
+        text (str): The path text the location was split from, handed over by the
+            parse that produced it. A field name may spell the path syntax, so a
+            name that was cut in two can only be read from the text, and reading
+            it needs no second parse of the message. Defaults to '', read as "no
+            text to read": the location is then walked exactly as it was parsed
 
     Returns:
         tuple[list, Any, bool] | NODEFAULT | object: (keys, value, resolved)
@@ -269,40 +327,73 @@ def _resolve_loc(loc, data, model, options, error_type=None):
     keys = []
     obj = data
     value = data
-    for index, part in enumerate(loc):
-        is_last = index == len(loc) - 1
+    parts = list(loc)
+    # The segments that are in the location but not in the text: a missing field
+    # and an unknown field are named in the message body, and a dict key is
+    # named outside the path. A reading rebuilds the levels below from the text,
+    # so those segments stay after the ones the text spells
+    if error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD:
+        tail = tuple(loc[-1:])
+    elif loc and loc[-1] is _DICT_KEY:
+        tail = (_DICT_KEY,)
+    else:
+        tail = ()
+
+    while parts:
+        part = parts.pop(0)
+        is_last = not parts
         model = unwrap_typehint(model)
         origin, args = origin_args(model)
+        # A name that holds `.` or `[` is written into the path whole, so the
+        # split read it as structure. A segment this level holds no entry for is
+        # where that shows: the text says which declared name it spelled, and the
+        # walk goes on with the name and the text of the levels below it
+        reading = _read_alias_level(text, part, obj, origin, args, options, error_type, is_last)
+        if reading is not None:
+            # The name is this segment, so it is consumed by this round. What
+            # follows it is the levels the text spells below, and a segment the
+            # message writes outside the path stays the trailing segment it is
+            name, rest = reading
+            parts[:] = [*_path_split(rest), *tail]
+            part = name
+            is_last = not parts
+        # The kind of the model the segment is read against, named after the
+        # union is settled: a member brings its kind back, a union of its own
+        # knows none
+        model_kind = None
 
+        member = None
         if origin is Union:
             # The path segment tells which member of the union msgspec followed,
             # the kind comes back with the member that matched
             member = _resolve_union_member(args, part, obj)
-            if member is NODEFAULT:
-                return NODEFAULT
-            model, model_kind = member
-            model = unwrap_typehint(model)
-            origin, args = origin_args(model)
-        else:
-            model_kind = None
+            if member is not NODEFAULT:
+                model, model_kind = member
+                model = unwrap_typehint(model)
+                origin, args = origin_args(model)
+        if model_kind is None and origin is not Union:
+            model_kind = is_struct_like(origin, unwrap=False)
 
-        # 1. A dict value, msgspec reports it as `...`
-        if part is _DICT_VALUE:
+        # 1. No member of the union reads the segment
+        if member is NODEFAULT:
+            return NODEFAULT
+
+        # 2. A dict value, msgspec reports it as `...`
+        elif part is _DICT_VALUE:
+            # A placeholder needs a dict model with a key and a value type
             if not _is_mapping(obj) or not args or len(args) < 2:
-                # A placeholder needs a dict model with a key and a value type
                 return NODEFAULT
-            child_model = args[1]
-            key = _find_failing_dict_value(obj, child_model, options)
+            key = _find_failing_dict_value(obj, args[1], options)
             if key is NODEFAULT:
                 return NODEFAULT
             keys.append(key)
-            obj = obj[key]
-            value = obj
-            model = child_model
+            obj = value = obj[key]
+            model = args[1]
+            text = _peel_text(text, part)
             continue
 
-        # 2. A dict key, msgspec reports it as `...key`, always the last segment
-        if part is _DICT_KEY:
+        # 3. A dict key, msgspec reports it as `...key`, always the last one
+        elif part is _DICT_KEY:
             if not is_last or not _is_mapping(obj) or not args:
                 return NODEFAULT
             key = _find_failing_dict_key(obj, args[0], options)
@@ -312,14 +403,8 @@ def _resolve_loc(loc, data, model, options, error_type=None):
             # The offending value is the key itself, not the value under it
             return keys, key, True
 
-        # The placeholders above return on their own, so only a segment that
-        # names a field or a position reaches this point, and that is the one
-        # that needs the kind
-        if model_kind is None:
-            model_kind = is_struct_like(origin, unwrap=False)
-
-        # 3. A list / tuple item
-        if type(part) is int:
+        # 4. A list / tuple item
+        elif type(part) is int:
             if part < 0:
                 # msgspec reports a position, never a negative index: a
                 # negative segment would silently address the last item
@@ -336,19 +421,20 @@ def _resolve_loc(loc, data, model, options, error_type=None):
                 # would hand back an item the model never looked at.
                 return NODEFAULT
             try:
-                obj = obj[part]
+                child = obj[part]
             except (IndexError, KeyError, TypeError):
-                return _missing_value(loc, index, keys, error_type)
+                return _missing_value([part, *parts], keys, error_type)
             keys.append(part)
-            value = obj
+            obj = value = child
             model = _get_index_model(origin, args, part, known_struct_type=model_kind)
+            text = _peel_text(text, part)
             continue
 
-        # 4. A field of a model
-        if model_kind:
+        # 5. A field of a model
+        elif model_kind:
             if type(part) is not str:
                 # A field is addressed by its name. A bool would even find the
-                # key `1` of a dict, every other type is not a name at all
+                # key `1` of a dict, every other type is not a name
                 return NODEFAULT
             if is_arraylike(origin, known_struct_type=model_kind, unwrap=False):
                 # An `array_like` struct and a NamedTuple are decoded from an
@@ -374,28 +460,34 @@ def _resolve_loc(loc, data, model, options, error_type=None):
                     # fabricates the value of a missing key, while msgspec still
                     # reports the field as missing
                     if part not in obj:
-                        return _missing_value(loc, index, keys, error_type)
-                    obj = obj[part]
+                        return _missing_value([part, *parts], keys, error_type)
+                    child = obj[part]
                 except (KeyError, TypeError):
                     # e.g. a field missing from the data
-                    return _missing_value(loc, index, keys, error_type)
+                    return _missing_value([part, *parts], keys, error_type)
             elif options.get('from_attributes'):
                 try:
-                    obj = getattr(obj, part)
+                    child = getattr(obj, part)
                 except (AttributeError, TypeError):
-                    return _missing_value(loc, index, keys, error_type)
+                    # e.g. a field missing from the source object
+                    return _missing_value([part, *parts], keys, error_type)
             else:
+                # The model is read by name, but the data is neither a mapping
+                # nor a source object, so no name can address it. That is the
+                # location, the data and the model disagreeing, not a field the
+                # data happens to be missing
                 return NODEFAULT
             keys.append(part)
-            value = obj
+            obj = value = child
             if not is_last:
                 try:
                     model = get_field_typehint(model, part, known_struct_type=model_kind)
                 except AttributeError:
                     return NODEFAULT
+            text = _peel_text(text, part)
             continue
 
-        # 5. The path does not match the model
+        # 6. The path does not match the model
         return NODEFAULT
 
     return keys, value, True
@@ -458,10 +550,13 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             confirm or deny it.
 
             The flag is what the walk established, not a claim that msgspec
-            meant that entry. The path text is split without the model, so a
-            field name that holds `.` or `[` is cut in two; such a path either
-            stops short, which reports False, or lands on a field the cut
-            happens to name, which can not be told apart from a correct walk.
+            meant that entry. The path is split without the model, so a field
+            name that holds `.` or `[` is cut in two; the walk reads such a name
+            back from the path text, which comes from the parse of the message
+            this call makes, or from `error.msg` when an `ErrorInfo` is handed
+            over. That text is used only when it spells the location handed
+            over: a hand-built location and a message may describe different
+            paths, and the walk then follows the location alone.
 
     Examples:
         class ItemInfo(Struct):
@@ -500,17 +595,29 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             # The caller's error is never rewritten, and the walk reports from
             # the error it is given
             error = _copy_with_loc(error, loc)
+        # The caller's error carries no path text, so the message is read here
+        # for it: this entry is the one that accepts an error it did not build,
+        # and a name that spells the path syntax can only be read from the text.
+        # The text is used only when the message spells the very location that
+        # was handed over: a hand-built location and a message can describe
+        # different paths, and reading a name out of a text that belongs to
+        # another path would point at an entry msgspec never named.
+        text = ''
+        if type(error.msg) is str and error.msg:
+            parsed, text = _parse_error_path(error.msg)
+            if parsed != loc:
+                text = ''
     else:
         # Anything that is not an error is text from msgspec, and the parse
-        # layer hands back a location that is a tuple and already marked, so
-        # nothing has to be settled for it
-        error = _parse_msgspec_error_marked(error)
+        # layer hands back a location that is a tuple and already marked,
+        # together with the path text it was split from
+        error, text = _parse_msgspec_error_with_path(error)
 
     _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
-    return _resolve_error_with(error, data, model, options)
+    return _resolve_error_with(error, data, model, options, text)
 
 
-def _resolve_error_with(error, data, model, options):
+def _resolve_error_with(error, data, model, options, text=''):
     """
     Walk a location against a model whose rules are already resolved.
 
@@ -524,6 +631,9 @@ def _resolve_error_with(error, data, model, options):
         data (Any): The data that was being validated
         model (Any): The target type, a decoder is already resolved to `.type`
         options (dict): Options of the equivalent `msgspec.convert` call
+        text (str): The path text `loc` was split from, as the parse handed it
+            over. Defaults to '', read as "the location was not parsed from a
+            text this call holds": the walk then has no text to read a name from
 
     Returns:
         ErrorInfoDetail: The same result `resolve_error()` reports
@@ -533,7 +643,7 @@ def _resolve_error_with(error, data, model, options):
     # answered with NODEFAULT at every step of the walk, and anything else that
     # escapes is a bug of ours. Swallowing it would hide that bug from the
     # tests instead of reporting it.
-    resolved = _resolve_loc(loc, data, model, options, error_type=error.type)
+    resolved = _resolve_loc(loc, data, model, options, error_type=error.type, text=text)
 
     if resolved is NODEFAULT:
         # The location is already marked, the failure path does not derive it
@@ -784,7 +894,7 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
-        error = _parse_msgspec_error_marked(e)
+        error, text = _parse_msgspec_error_with_path(e)
 
     # Only `convert` reports here, and it rejects an already decoded object at a
     # `msgspec.Raw` field, so a raw-shaped error is that artifact and not a data
@@ -792,8 +902,10 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
     # hides, so the value is validated again with a placeholder raw pinned at
     # the reported location.
     if error.ctx.may_raw_rejection:
-        # The location is the one of the error that call reports, not the first
+        # The location is the one of the error that call reports, not the first,
+        # and so is the text it was split from: that call parsed its own message
         error = _validate_entry(data, model, options)
+        text = ''
     if error is None or error is NODEFAULT:
         # Only a raw field complains: every value is the one the caller passed,
         # but an in-memory object can never build a raw field, so there is no
@@ -805,7 +917,7 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
             loc_resolved=True)
     # The model and the options are already resolved, `resolve_error` would
     # resolve them a second time from the same arguments
-    return NODEFAULT, _resolve_error_with(error, data, model, options)
+    return NODEFAULT, _resolve_error_with(error, data, model, options, text)
 
 
 @overload
@@ -867,7 +979,7 @@ def load_json_with_error_detail(data, model_or_decoder):
             return decode_json(data, type=model), NODEFAULT
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
-        error = _parse_msgspec_error_marked(e)
+        error, text = _parse_msgspec_error_with_path(e)
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain
@@ -896,7 +1008,7 @@ def load_json_with_error_detail(data, model_or_decoder):
     if raw is NODEFAULT:
         # No raw data to walk, the location keeps msgspec's placeholders
         return NODEFAULT, _unresolved_detail(error, error.loc)
-    detail = _resolve_error_with(error, raw, model, options)
+    detail = _resolve_error_with(error, raw, model, options, text)
     if repaired and _contains_replacement(detail.error_value):
         # The located value holds a character the repair wrote, it is not the
         # real one. The location is still useful, the value is not handed back.
@@ -1022,7 +1134,7 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
             return decode_msgpack(data, type=model), NODEFAULT
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
-        error = _parse_msgspec_error_marked(e)
+        error, text = _parse_msgspec_error_with_path(e)
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain
@@ -1051,7 +1163,7 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
     if raw is NODEFAULT:
         # No raw data to walk, the location keeps msgspec's placeholders
         return NODEFAULT, _unresolved_detail(error, error.loc)
-    detail = _resolve_error_with(error, raw, model, options)
+    detail = _resolve_error_with(error, raw, model, options, text)
     if repaired and _contains_replacement(detail.error_value):
         # The located value holds a character the repair wrote, it is not the
         # real one. The location is still useful, the value is not handed back.

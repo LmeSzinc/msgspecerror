@@ -4,7 +4,7 @@ from msgspec import NODEFAULT, UNSET, Struct, field, to_builtins
 
 from .const import MSGSPEC_0_22_PLUS, ErrorType
 from .parse_ctx import ErrorCtx, KEY_got, get_length_ctx, get_number_ctx, get_pattern_ctx
-from .parse_path import _DICT_KEY, KEY_at, KEY_at_check, KEY_at_key_in, _get_error_path_marked, _render_loc
+from .parse_path import _DICT_KEY, KEY_at, KEY_at_check, KEY_at_key_in, _parse_error_path, _render_loc
 
 # Placeholders msgspec leaves in an error path for a dict entry
 PLACEHOLDER_VALUE = '...'
@@ -303,7 +303,7 @@ def get_error_type(error, loc=None):
                 # The raw flag needs the path: a dict key can name a raw type
                 # and still be a real error. The marked form is used even here,
                 # so the flag is decided on the same spelling as everywhere else
-                loc = _get_error_path_marked(error)
+                loc = _parse_error_path(error)[0]
             # `expected` goes into `_make_error`, it decides the raw flag
             err = _make_error(error, ErrorType.TYPE_MISMATCH, expected=expected, loc=loc)
             if got_val:
@@ -457,8 +457,28 @@ def _parse_msgspec_error_marked(error):
     Returns:
         ErrorInfo: The parsed error, its location holds markers
     """
+    return _parse_msgspec_error_with_path(error)[0]
+
+
+def _parse_msgspec_error_with_path(error):
+    """
+    Parse an error, keeping its location marked and the path text with it.
+
+    The text is the one the location was split from, so a walker that holds the
+    names of a level can read a name holding `.` or `[` from it without
+    tokenizing the message a second time. Only the parse that produced the
+    location can hand it back: the location alone does not say where such a name
+    begins.
+
+    Args:
+        error (str | Exception): The raw error message, see parse_msgspec_error()
+
+    Returns:
+        tuple[ErrorInfo, str]: (error, text) — the parsed error with markers, and
+            the path text as msgspec wrote it, '' when the message carries no path
+    """
     msg = str(error)
-    marked = _get_error_path_marked(msg)
+    marked, text = _parse_error_path(msg)
     # msgspec wraps a ValueError / TypeError raised by user code in a
     # `ValidationError` and sets the original exception as the cause, see
     # `ms_maybe_wrap_validation_error()`. Such a message is the user's own text,
@@ -472,7 +492,7 @@ def _parse_msgspec_error_marked(error):
         # the text msgspec writes, and `_make_error()` knows both spellings
         result = get_error_type(msg, marked)
     result.loc = marked
-    return result
+    return result, text
 
 
 def _render_error(error):

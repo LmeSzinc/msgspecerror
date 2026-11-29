@@ -12,13 +12,17 @@ from .locate import (
     _get_index_model, _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
 from .parse_decoder import _type_error, get_decoder_model
-from .parse_error import _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked, parse_msgspec_error
+from .parse_error import (
+    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked,
+    _parse_msgspec_error_with_path, parse_msgspec_error
+)
 from .parse_model import get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
-from .parse_path import _DICT_KEY, _DICT_VALUE, _render_loc
+from .parse_path import _DICT_KEY, _DICT_VALUE, _path_split, _peel_text, _render_loc
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
+from .resolve_loc import read_alias_name
 
 
 # Returned in place of an error when the location contradicts the model. It is
@@ -366,7 +370,7 @@ def _resolve_union_member(model_args, part, obj, unknown_field=False):
 
 
 def _repair_once(
-        raw_obj, model, error: ErrorInfo, guess_default=False, kwargs=None, undo=None
+        raw_obj, model, error: ErrorInfo, guess_default=False, kwargs=None, undo=None, text=''
 ) -> "tuple[Any, ErrorInfo | Type[NODEFAULT]]":
     """
     Args:
@@ -385,6 +389,11 @@ def _repair_once(
             rules that rejected the input
         undo (_RepairJournal | None): The journal of the caller's object, None when the
             object is freshly decoded and nobody else holds it
+        text (str): The path text `error.loc` was split from, as the parse layer
+            handed it over. Defaults to '', read as "the location was not parsed
+            from a text this call holds": a name the split cut in two is then
+            walked as it was cut
+
     Returns:
         tuple[Any, ErrorInfo | _NoDefault | object]: (obj, error) the repaired object
             and fixed error. If repair failed, obj will be NODEFAULT. If this
@@ -392,16 +401,18 @@ def _repair_once(
             be collected. If the location contradicts the model, error is
             `_LOCATION_CONFLICT` and nothing has been written.
     """
-    # The error comes from the parse layer, so its location is a marked tuple
-    # already: a dict placeholder is the marker, a field named `...` is a plain
-    # segment, and the walk below decides on the marker alone
-    loc = error.loc
+    # The location is walked as a list: a name the path text spells over more
+    # than one segment is spliced back into the one name msgspec wrote, and the
+    # segments below it follow the text. A dict placeholder is the marker, a
+    # field named `...` is a plain segment, and the walk below decides on the
+    # marker alone
+    loc = list(error.loc)
     # The positions name the data as this round found it, and a removal moves
     # every item behind it. They are translated here, before anything is
     # written: a translation taken afterwards would count this round's own
     # removal as well. The walk below keeps using `loc`, the positions the data
     # has, and `reported` follows it wherever it resolves a placeholder.
-    reported = undo.origin_loc(raw_obj, loc) if undo is not None else loc
+    reported = undo.origin_loc(raw_obj, error.loc) if undo is not None else error.loc
     error.loc = reported
 
     # handle root error
@@ -415,13 +426,27 @@ def _repair_once(
 
     # handle errors in deep path
     obj = raw_obj
-    last_index = len(loc) - 1
+    # The trailing segment the text does not spell: a missing field and an
+    # unknown field are named in the message body, and a dict key is named
+    # outside the path. A splice replaces the segments the text spells, so those
+    # segments go back after it
+    if error.type is _MISSING_FIELD or error.type is _UNKNOWN_FIELD:
+        tail = tuple(loc[-1:])
+    elif loc[-1] is _DICT_KEY:
+        tail = (_DICT_KEY,)
+    else:
+        tail = ()
     # The data and key of the innermost list/dict level we have stepped into, the entry is
     # popped when the value inside it can't be repaired
     last_collection_data = None
     last_collection_key = None
-    for i, part in enumerate(loc):
-        is_last = i == last_index
+    index = 0
+    while index < len(loc):
+        part = loc[index]
+        # `i` names the segment, `index` the one after it: a splice rewrites
+        # `loc` from `i` on, and the walk then reads the spliced segments
+        i, index = index, index + 1
+        is_last = index == len(loc)
 
         # A field typehint may be wrapped (Annotated, NewType, Final), msgspec decodes
         # the field as the unwrapped typehint, so the walk should use it too. A
@@ -430,6 +455,26 @@ def _repair_once(
         model = unwrap_typehint(model)
 
         model_origin, model_args = origin_args(model)
+        # A name that holds `.` or `[` is written into the path whole, so the
+        # split read it as structure. When the segment names no entry of this
+        # level, the text says which declared name it spelled: the name replaces
+        # the segments below it as well, since they were all cut out of the same
+        # text, and the walk goes on with the path as the text spells it.
+        # The trailing segment of a missing or an unknown field is named in the
+        # message body instead, so the text does not spell it and nothing here
+        # may replace it
+        named_in_the_body = is_last and error.type in (_MISSING_FIELD, _UNKNOWN_FIELD)
+        if text and not named_in_the_body and type(part) is str \
+                and _is_mapping(obj) and part not in obj:
+            reading = read_alias_name(text, model_origin, model_args, obj)
+            if reading is not None:
+                name, rest = reading
+                loc[i:] = [name, *_path_split(rest), *tail]
+                reported = reported[:i] + tuple(loc[i:])
+                error.loc = reported
+                part = name
+                is_last = i + 1 == len(loc)
+
         if model_origin is Union:
             # The error path points into one member of the union, the kind comes
             # back with it: naming it is what found the member. An unknown field
@@ -522,9 +567,10 @@ def _repair_once(
                     # translated here, where the data they name is reachable. The
                     # path below the placeholder is the one the parser wrote: the
                     # loop reads `loc`, which nothing rewrites.
-                    reported = reported[:i + 1] + undo.origin_loc(obj, loc[i + 1:])
+                    reported = reported[:i + 1] + undo.origin_loc(obj, tuple(loc[i + 1:]))
                     error.loc = reported
                 model = child_model
+                text = _peel_text(text, part)
                 continue
 
         # 2. Invalid dict key
@@ -667,6 +713,7 @@ def _repair_once(
                         return NODEFAULT, error
                     return raw_obj, error
                 model = item_model
+                text = _peel_text(text, part)
                 continue
             item_model = _get_item_model(model_origin, model_args, part)
             if is_last:
@@ -715,6 +762,7 @@ def _repair_once(
                     # this should happen, unless raw_obj and error.loc don't match
                     return NODEFAULT, error
                 model = item_model
+                text = _peel_text(text, part)
                 continue
 
         # 4. Invalid field of a model
@@ -831,6 +879,7 @@ def _repair_once(
                     if not _pop_last_collection(last_collection_data, last_collection_key, undo):
                         return NODEFAULT, error
                     return raw_obj, error
+                text = _peel_text(text, part)
                 continue
 
         # 5. Fallback
@@ -958,7 +1007,7 @@ def _handle_obj_repair(
             list of collected errors, each a detail whose `loc_resolved` says
             whether the location is the one the walk confirmed
     """
-    error = _parse_msgspec_error_marked(error)
+    error, text = _parse_msgspec_error_with_path(error)
     # `codec is None` means the failed call was `convert`, the only direction
     # that rejects an already decoded object at a `msgspec.Raw` field. A load
     # family fails inside the typed decoder instead, which takes the payload
@@ -984,7 +1033,7 @@ def _handle_obj_repair(
                 # The raw field was ahead of another error. The re-encoded object
                 # has the same shape, so its location is usable and the repair
                 # goes on instead of giving up on the entry.
-                error = _parse_msgspec_error_marked(rebuild_error)
+                error, text = _parse_msgspec_error_with_path(rebuild_error)
                 from_convert = False
                 # The decoder rejects a raw field as well, so this msgspec can
                 # not build the model from the object either
@@ -1017,7 +1066,7 @@ def _handle_obj_repair(
         else:
             # repair once
             raw_obj, error = _repair_once(
-                raw_obj, model, error, guess_default=guess_default, kwargs=kwargs, undo=undo)
+                raw_obj, model, error, guess_default=guess_default, kwargs=kwargs, undo=undo, text=text)
             if error is _LOCATION_CONFLICT:
                 # Nothing was written, the object is left as the caller passed
                 # it (or is freshly decoded and dropped). The caller gets an
@@ -1050,7 +1099,7 @@ def _handle_obj_repair(
         try:
             return convert(raw_obj, model, **(kwargs or {})), collected_errors
         except ValidationError as e:
-            error = _parse_msgspec_error_marked(e)
+            error, text = _parse_msgspec_error_with_path(e)
             from_convert = True
             if error.ctx.may_raw_rejection:
                 # Another raw field, the loop fills it in the next round

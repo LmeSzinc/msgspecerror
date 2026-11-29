@@ -185,6 +185,41 @@ def _path_split(path):
             yield from _path_split_part(field_index)
 
 
+def _peel_text(text, part):
+    """
+    Take the spelling of a walked segment off the front of a level's text.
+
+    A field is written as `.` + name, a position as `[i]`, and the dict value
+    placeholder as `[...]`. The dict key placeholder writes nothing into the
+    path, it says `at `key` in `$...``, so it leaves the text as it is.
+
+    The walk goes one level at a time, so the text is the text of the level the
+    segment was walked at: what is left after its spelling is the text of the
+    level below, and that is what the next iteration reads.
+
+    Args:
+        text (str): Text of the level `part` was walked at
+        part (int | str | object): Segment that has just been walked
+
+    Returns:
+        str: Text of the level below, or '' when the text does not start with
+            that spelling. That happens when the location and the message were
+            not produced by one parse, and a name read from the wrong text would
+            be a guess, so nothing is offered from there on
+    """
+    if type(part) is str:
+        spelling = '.' + part
+    elif type(part) is int:
+        spelling = f'[{part}]'
+    elif part is _DICT_VALUE:
+        spelling = '[...]'
+    else:
+        return text
+    if text.startswith(spelling):
+        return text[len(spelling):]
+    return ''
+
+
 def get_error_path(error):
     """
     Args:
@@ -248,9 +283,16 @@ def _split_body_name(body):
     return left, right
 
 
-def _get_error_path_marked(error):
+def _parse_error_path(error):
     """
-    Parse the path of an error message, keeping the placeholders apart.
+    Parse the path of an error message into its segments and its text
+
+    One parse hands back both forms: the marked location a walker reads, and the
+    text the location was split from. The text is what tells a name that holds
+    `.` or `[` from the segments the split cut it into, so a walker that holds
+    the names of a level reads the text instead, and a caller that hands the
+    location over hands the text with it rather than tokenizing the message a
+    second time.
 
     The segments are the same `_path_split()` produces, except that a dict value
     and a dict key placeholder are the markers instead of the text `...` /
@@ -261,64 +303,80 @@ def _get_error_path_marked(error):
     The markers are internal: `get_error_path()` renders them back to text for a
     caller, and so does the `loc` of an `ErrorInfo` the package hands out.
 
+    Only the `$` root marker and the closing backtick are removed from the text.
+    The leading `.` of the first name is kept: a name is written as `.` + name,
+    so that dot is part of what the text spells.
+
+    A missing field and an unknown field are named in the message body, and a
+    dict key is reported as `key` outside the path, so the location holds a
+    segment the text does not spell. That segment is the trailing one, and it is
+    appended to the segments the text gives.
+
+    Args:
+        error (str): The message
+
+    Returns:
+        tuple[tuple, str]: (loc, text). `loc` holds the segments, placeholders
+            as markers; `text` is the path exactly as msgspec wrote it, and ''
+            when the message carries no path
+    """
+    # Object contains unknown field `RepairThresho` ld1` - at `$.opsi`
+    # Object missing required field `id`
+    if error.startswith('Object missing required field ') \
+            or error.startswith('Object contains unknown field '):
+        # The name is written between backticks, and the wrapping is what
+        # delimits it; the text after it is the path the field is reported at
+        name, text = _split_body_name(error[30:])
+        # The name is the trailing segment whatever it spells, an empty name
+        # included: it is written by the wrapper, not read from the text
+        tail = (name,)
+    else:
+        # Expected `MyCustomClass`, got `str` - at `$.custom_field`
+        # check KEY_at first, because this is the most common error
+        _, sep, text = error.partition(KEY_at)
+        tail = ()
+        if not sep:
+            # When having invalid dict key, we define a new special path "...key"
+            # Expected `str`, got `int` - at `key` in `$.member_map`
+            # will be parsed as ('member_map', '...key')
+            _, sep, text = error.partition(KEY_at_key_in)
+            if not sep:
+                # no path
+                return (), ''
+            tail = (_DICT_KEY,)
+    if text.endswith('`'):
+        # msgspec closes the path with a backtick, a name may spell one itself
+        text = text[:-1]
+    # Strip the leading dot that connects the root marker `$` to the first
+    # component — BUT only when it's followed by a real field name.
+    # `$.foo` → `foo`, but `$.` / `$..` / `$.[0]` keep the dot because
+    # it IS the first component's separator for an empty field.
+    path = text
+    if path.startswith('.'):
+        right = path[1:]
+        if right and not right.startswith(('.', '[')):
+            path = right
+    # A name that is cut out of the text is the trailing segment already, so the
+    # segments the text spells and the ones it does not are handed back as one
+    segments = tuple(_path_split(path))
+    if tail:
+        # Nothing to append in the common case, and the tuple is already the
+        # answer then
+        segments += tail
+    return segments, text
+
+
+def _get_error_path_marked(error):
+    """
+    Parse the path of an error message, keeping the placeholders apart.
+
+    The location on its own, for the callers that only walk it. Read
+    `_parse_error_path()` when the text is needed as well.
+
     Args:
         error (str): The message
 
     Returns:
         tuple[int | str | object]: Location, placeholders as markers
     """
-    # Object contains unknown field `RepairThresho` ld1` - at `$.opsi`
-    # Object missing required field `id`
-    names_field = error.startswith('Object missing required field ') \
-        or error.startswith('Object contains unknown field ')
-    if names_field:
-        # The name is written between backticks, and the wrapping is what
-        # delimits it; the text after it is the path the field is reported at
-        field, error = _split_body_name(error[30:])
-        if not error:
-            # No path suffix: the field name is the entire path
-            return (field,)
-        is_dict_key = False
-    else:
-        field = ''
-        # Expected `MyCustomClass`, got `str` - at `$.custom_field`
-        # check KEY_at first, because this is the most common error
-        _, sep, right = error.partition(KEY_at)
-        if sep:
-            error = right
-            is_dict_key = False
-        else:
-            # When having invalid dict key, we define a new special path "...key"
-            # Expected `str`, got `int` - at `key` in `$.member_map`
-            # will be parsed as ('member_map', '...key')
-            _, sep, right = error.partition(KEY_at_key_in)
-            if sep:
-                error = right
-                is_dict_key = True
-            else:
-                # no path
-                return ()
-
-    if error.endswith('`'):
-        error = error[:-1]
-    # Strip the leading dot that connects the root marker `$` to the
-    # first component — BUT only when it's followed by a real field name.
-    # `$.foo` → `foo`, but `$.` / `$..` / `$.[0]` keep the dot because
-    # it IS the first component's separator for an empty field.
-    # if error.startswith('.') and len(error) > 1 and error[1] not in ('.', '['):
-    #     error = error[1:]
-    if error.startswith('.'):
-        right = error[1:]
-        if right and not right.startswith(('.', '[')):
-            error = right
-
-    # pydantic style that tells you ('custom_field', 'id') is missing
-    if names_field:
-        # The name is the trailing segment whatever it spells, an empty name
-        # included: it is written by the wrapper, not read from the text
-        return tuple(_path_split(error)) + (field,)
-    if is_dict_key:
-        path = list(_path_split(error))
-        path.append(_DICT_KEY)
-        return tuple(path)
-    return tuple(_path_split(error))
+    return _parse_error_path(error)[0]
