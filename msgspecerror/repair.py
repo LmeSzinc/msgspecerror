@@ -16,7 +16,9 @@ from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked,
     _parse_msgspec_error_with_path, parse_msgspec_error
 )
-from .parse_model import get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
+from .parse_model import (
+    get_encode_name, get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
+)
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _peel_text, _render_loc
 from .parse_position import get_position_count
@@ -452,6 +454,12 @@ def _repair_once(
         model = unwrap_typehint(model)
 
         model_origin, model_args = origin_args(model)
+        # The name the level is spelled with. A source object reads a renamed
+        # field by its Python name, and msgspec reports that name, while the
+        # repair writes into a dict keyed the way a decoded mapping is read: the
+        # key addresses the data, the spelling stays in the location and in the
+        # text of the levels below
+        spelled = part
         # A name that holds `.` or `[` is written into the path whole, so the
         # split read it as structure. When the segment names no entry of this
         # level, the text says which declared name it spelled: the name replaces
@@ -474,7 +482,7 @@ def _repair_once(
                 loc[i:] = [name, *segments, *tail]
                 reported = reported[:i] + tuple(loc[i:])
                 error.loc = reported
-                part = name
+                part = spelled = name
                 is_last = i + 1 == len(loc)
 
         if model_origin is Union:
@@ -780,6 +788,14 @@ def _repair_once(
             if not _is_writable_mapping(obj):
                 # A field name implies an object model, but obj doesn't match.
                 return NODEFAULT, error
+            if kwargs is not None and kwargs.get('from_attributes') \
+                    and type(part) is str and not unknown_field and part not in obj:
+                # A source object names a renamed field by its Python name, and
+                # msgspec reports that name, while this walk writes into a dict
+                # keyed the way a decoded mapping is read. The encode name is
+                # that key; a name that already is one comes back as it is. The
+                # model is already unwrapped here, and the kind is known
+                part = get_encode_name(model_origin, part, known_struct_type=model_kind, unwrap=False)
             if is_last:
                 # An unknown field is a key the model does not declare. Deleting
                 # it is the minimal repair and the only one that keeps the row:
@@ -878,7 +894,7 @@ def _repair_once(
                     if not _pop_last_collection(last_collection_data, last_collection_key, undo):
                         return NODEFAULT, error
                     return raw_obj, error
-                text = _peel_text(text, part)
+                text = _peel_text(text, spelled)
                 continue
 
         # 5. Fallback

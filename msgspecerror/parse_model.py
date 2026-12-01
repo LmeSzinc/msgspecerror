@@ -19,8 +19,8 @@ from .parse_model_namedtuple import (
     get_namedtuple_model_changes, has_namedtuple_field
 )
 from .parse_model_struct import (
-    get_struct_field_default, get_struct_field_name, get_struct_field_names, get_struct_field_typehint,
-    get_struct_model_changes, has_struct_field, is_struct_arraylike
+    get_struct_encode_name, get_struct_field_default, get_struct_field_name, get_struct_field_names,
+    get_struct_field_typehint, get_struct_model_changes, has_struct_field, is_struct_arraylike
 )
 from .parse_model_typeddict import (
     get_typeddict_field_default, get_typeddict_field_names, get_typeddict_field_typehint, get_typeddict_model_changes,
@@ -158,6 +158,36 @@ def get_field_names(model, known_struct_type=None, unwrap=True):
         return get_attrs_field_names(model, unwrap=unwrap)
 
     raise AttributeError(f'Type {model} is not a struct-like model')
+
+
+def get_encode_name(model, name, known_struct_type=None, unwrap=True):
+    """
+    Resolve a field name to the name msgspec reads a mapping by
+
+    Only a `msgspec.Struct` renames a field, so only a struct has two names for
+    one field: the Python attribute name a source object is read by, and the
+    encode name a decoded mapping and an error path use. Every other kind has no
+    rename, so the name is its own key.
+
+    Args:
+        model: A `msgspec.Struct`, dataclass, TypedDict, NamedTuple or attrs
+            class, or a parametrized generic alias of one
+        name (str): Field name or encode name
+        known_struct_type (str): Defaults to None. The model kind as returned by
+            `is_struct_like()`, when the caller already knows it
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        str: The encode name, `name` itself when it already is one, when the
+            model has no rename, or when it declares no field by that name
+    """
+    if known_struct_type is None:
+        known_struct_type = is_struct_like(model, unwrap=unwrap)
+
+    if known_struct_type == 'struct':
+        return get_struct_encode_name(model, name, unwrap=unwrap)
+    return name
 
 
 def has_field(model, name, known_struct_type=None, unwrap=True):

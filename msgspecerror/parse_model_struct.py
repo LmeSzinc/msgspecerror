@@ -166,6 +166,46 @@ def get_struct_field_names(model, unwrap=True):
     return names
 
 
+def get_struct_encode_name(model, name, unwrap=True):
+    """
+    Resolve a name to the encode name (serialization name).
+
+    Accepts both field names and encode names (serialization names defined via ``field(name=...)``).
+    The encode name is the one msgspec reads a mapping by and writes into an
+    error path, so it is the key a dict repaired for a source object is stored
+    under, while the field name is what the object is read by.
+
+    Args:
+        model: Subclass of msgspec.Struct, or a parametrized generic alias of one (e.g. `Box[int]`)
+        name (str): Field name or encode name
+        unwrap (bool): True by default, a parametrized generic alias is unwrapped
+            to its origin class. Pass False when `model` is already unwrapped
+
+    Returns:
+        str: encode name, or `name` itself when the struct declares no field by
+            that name
+
+    Raises:
+        AttributeError: if `model` is not a valid msgspec.Struct
+    """
+    struct_model = unwrap_model(model) if unwrap else model
+    try:
+        field_names = struct_model.__struct_fields__
+        encode_names = struct_model.__struct_encode_fields__
+    except AttributeError:
+        raise AttributeError(f'Type {model} is not a valid msgspec.Struct')
+
+    # The name is already the key a mapping is read by
+    if name in encode_names:
+        return name
+    try:
+        index = field_names.index(name)
+    except ValueError:
+        # No field by that name, so there is no other name to hand back
+        return name
+    return encode_names[index]
+
+
 def has_struct_field(model, name, unwrap=True):
     """
     Check whether a struct reads a payload key as one of its fields

@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple
 
 import msgspec
 import pytest
-from msgspec import NODEFAULT, Struct, ValidationError, convert
+from msgspec import NODEFAULT, Struct, ValidationError, convert, field
 
 from msgspecerror import convert_with_default
 from msgspecerror.const import ErrorType
@@ -725,7 +725,7 @@ class TestFromAttributes:
 
         looked_up = []
         monkeypatch.setattr(
-            locate_mod, '_snapshot_field_names',
+            locate_mod, '_snapshot_fields',
             lambda *args, **kwargs: looked_up.append(args) or ())
 
         assert locate_mod._attribute_snapshot(value, Req, 'struct') is None
@@ -747,7 +747,7 @@ class TestFromAttributes:
 
         looked_up = []
         monkeypatch.setattr(
-            locate_mod, '_snapshot_field_names',
+            locate_mod, '_snapshot_fields',
             lambda *args, **kwargs: looked_up.append(args) or ())
 
         assert locate_mod._attribute_snapshot(Explodes(), Req, kind) is None
@@ -790,22 +790,181 @@ class TestFromAttributes:
         # A dict is still repaired in place, the snapshot does not take it over
         assert data == {'a': 0, 'b': 'ok'}
 
-    def test_a_renamed_model_keeps_the_old_answer(self):
-        """A dict is decoded by the encoded name, the error names the attribute.
+    def test_a_renamed_model_reads_the_attribute_name(self):
+        """msgspec reads the Python field name first, and so does the snapshot.
 
-        Mixing the two would silently drop every renamed field, so this shape is
-        left to the old behaviour instead of being repaired wrongly. See P2-17.
+        The value is stored under the encode name, because that is the key a dict
+        is decoded by, and the location keeps the name the input uses.
         """
 
         class Renamed(Struct, rename='camel'):
             some_field: int = 0
             other: str = 'y'
 
+        source = Obj(some_field='bad', other='keep')
         result, errors = convert_with_default(
-            Obj(some_field='bad', other='keep'), Renamed, from_attributes=True, guess_default=True)
+            source, Renamed, from_attributes=True, guess_default=True)
 
-        assert result == Renamed(some_field=0, other='y')
-        assert [e.loc for e in errors] == [('some_field',)]
+        assert result == Renamed(some_field=0, other='keep')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('some_field',), True)]
+        # The object itself is never written
+        assert (source.some_field, source.other) == ('bad', 'keep')
+
+    def test_a_renamed_model_reads_the_encode_attribute(self):
+        """The encode name is the fallback msgspec reads when the attribute is absent."""
+
+        class Renamed(Struct, rename='camel'):
+            some_field: int = 0
+            other: str = 'y'
+
+        source = Obj(someField='bad', other='keep')
+        result, errors = convert_with_default(
+            source, Renamed, from_attributes=True, guess_default=True)
+
+        assert result == Renamed(some_field=0, other='keep')
+        assert [e.loc for e in errors] == [('someField',)]
+        assert errors[0].loc_resolved is True
+
+    def test_an_aliased_field_is_repaired(self):
+        """An encode name is one segment, and the repair writes by that key.
+
+        The source object holds the attribute the encode name spells, msgspec
+        reports it whole in the path, and the location names it whole. Repairing
+        the copy fixes that field and keeps the siblings, which used to be
+        replaced by a default object along with it.
+        """
+
+        class Aliased(Struct):
+            x: int = field(name='a.b', default=0)
+            keep: str = 'default'
+
+        source = Obj(**{'a.b': 'bad', 'keep': 'important'})
+        result, errors = convert_with_default(source, Aliased, from_attributes=True)
+
+        assert result == Aliased(x=0, keep='important')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('a.b',), True)]
+        assert (getattr(source, 'a.b'), source.keep) == ('bad', 'important')
+
+    @pytest.mark.parametrize('alias', ['[...]', '[0]', 'item.name', 'item[0]', 'user[0]name'])
+    def test_a_name_that_spells_path_syntax_is_repaired(self, alias):
+        """The split reads the name as structure, the walk reads it from the text."""
+
+        class Aliased(Struct):
+            x: int = field(name=alias, default=0)
+            keep: str = 'default'
+
+        source = Obj(**{alias: 'bad', 'keep': 'important'})
+        result, errors = convert_with_default(source, Aliased, from_attributes=True)
+
+        assert result == Aliased(x=0, keep='important')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [((alias,), True)]
+        assert getattr(source, alias) == 'bad'
+
+    def test_the_field_name_wins_over_the_encode_name(self):
+        """Both attributes present: msgspec reads the Python field name, so does the snapshot.
+
+        The encode name is only the fallback, so a valid value under the field name
+        is the one that counts and the encode-name attribute is never read.
+        """
+
+        class Renamed(Struct, rename='camel'):
+            some_field: int = 0
+            kept: str = ''
+
+        source = Obj(some_field=5, someField='BAD', kept='k')
+        result, errors = convert_with_default(source, Renamed, from_attributes=True)
+
+        assert result == Renamed(some_field=5, kept='k')
+        assert errors == []
+
+    def test_a_valid_value_under_the_field_name_is_kept(self):
+        """A field read by its Python name is repaired, not dropped.
+
+        msgspec reads the attribute the input spells, so a valid value there is
+        part of the document: the snapshot stores it under the encode name, and a
+        sibling that fails is the only thing the repair touches.
+        """
+
+        class Renamed(Struct, rename='camel'):
+            some_field: int = 0
+            other: int = 0
+            kept: str = ''
+
+        source = Obj(some_field=5, other='BAD', kept='important')
+        result, errors = convert_with_default(source, Renamed, from_attributes=True)
+
+        assert result == Renamed(some_field=5, other=0, kept='important')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('other',), True)]
+        # The object itself is never written
+        assert (source.some_field, source.other, source.kept) == (5, 'BAD', 'important')
+
+    def test_a_field_name_attribute_is_read(self):
+        """The Python field name of an aliased field is an attribute msgspec reads."""
+
+        class Aliased(Struct):
+            x: int = field(name='userName', default=0)
+            keep: str = 'default'
+
+        source = Obj(x='bad', keep='important')
+        result, errors = convert_with_default(source, Aliased, from_attributes=True)
+
+        assert result == Aliased(x=0, keep='important')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('x',), True)]
+        assert (source.x, source.keep) == ('bad', 'important')
+
+    def test_an_aliased_field_inside_a_nested_object_is_repaired(self):
+        class Inner(Struct):
+            x: int = field(name='a.b', default=0)
+            keep: str = 'default'
+
+        class Outer(Struct):
+            inner: Inner = None
+            tag: str = 't'
+
+        source = Obj(inner=Obj(**{'a.b': 'bad', 'keep': 'important'}), tag='top')
+        result, errors = convert_with_default(source, Outer, from_attributes=True)
+
+        assert result == Outer(inner=Inner(x=0, keep='important'), tag='top')
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('inner', 'a.b'), True)]
+        assert getattr(source.inner, 'a.b') == 'bad'
+
+    def test_two_readings_of_one_text_write_nothing(self):
+        """A level that holds both candidates is not answered by a guess."""
+
+        class Inner(Struct):
+            name: int = 0
+
+        class Collide(Struct):
+            inner: Inner = field(default_factory=Inner)
+            v: int = field(name='inner.name', default=7)
+
+        source = Obj(inner=Obj(name=5))
+        setattr(source, 'inner.name', 'bad')
+        result, errors = convert_with_default(source, Collide, from_attributes=True)
+
+        assert result == Collide(inner=Inner(name=0), v=7)
+        assert [(e.loc, e.loc_resolved) for e in errors] == [(('inner', 'name'), False)]
+        # Neither attribute of the source is written
+        assert (getattr(source, 'inner.name'), source.inner.name) == ('bad', 5)
+
+    def test_a_dict_key_is_not_read_as_a_field_name(self):
+        """A dict is read by encode name, so its keys are never renamed.
+
+        The same option is on, but the data is a dict: a key spelling the Python
+        field name is a real unknown field there, and deleting it must not be
+        turned into a write at the encode name.
+        """
+
+        class Camel(Struct, forbid_unknown_fields=True, rename='camel'):
+            some_field: int = 0
+            other: str = 'y'
+
+        data = {'some_field': 1, 'someField': 2, 'other': 'keep'}
+        result, errors = convert_with_default(data, Camel, from_attributes=True)
+
+        assert result == Camel(some_field=2, other='keep')
+        assert [(e.type, e.loc) for e in errors] == [(ErrorType.UNKNOWN_FIELD, ('some_field',))]
+        assert data == {'someField': 2, 'other': 'keep'}
 
 
 class Dict2(Struct):

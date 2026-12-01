@@ -1,6 +1,6 @@
-from msgspec import Struct
+from msgspec import Struct, field
 
-from msgspecerror.parse_model import get_field_name
+from msgspecerror.parse_model import get_encode_name, get_field_name
 
 
 # Structs for testing rename strategies.
@@ -211,3 +211,41 @@ class TestGetFieldNameWithRename:
     def test_rename_inherited_child_field(self):
         """rename on parent struct: child's own field follows parent rename."""
         assert get_field_name(ChildOfRenameLower, "child_field") == "child_field"
+
+
+class AliasedField(Struct):
+    """A struct whose aliases are set one field at a time."""
+    plain: int = 0
+    x: int = field(name="userName", default=0)
+    y: int = field(name="a.b", default=0)
+
+
+class TestGetEncodeName:
+    """Tests for `get_encode_name`, the inverse of `get_field_name`."""
+
+    def test_a_field_name_resolves_to_its_encode_name(self):
+        assert get_encode_name(AliasedField, "x") == "userName"
+        assert get_encode_name(AliasedField, "y") == "a.b"
+
+    def test_an_encode_name_returns_itself(self):
+        """A name a mapping is already read by is the answer, not a second lookup."""
+        assert get_encode_name(AliasedField, "userName") == "userName"
+        assert get_encode_name(AliasedField, "a.b") == "a.b"
+
+    def test_a_field_without_an_alias_returns_itself(self):
+        assert get_encode_name(AliasedField, "plain") == "plain"
+
+    def test_a_name_the_struct_does_not_declare_returns_itself(self):
+        """An unknown field has no other name, and a missing one must not raise."""
+        assert get_encode_name(AliasedField, "missing") == "missing"
+
+    def test_a_rename_strategy_is_followed(self):
+        assert get_encode_name(RenameCamel, "some_field") == "someField"
+        assert get_encode_name(RenameCamel, "userId") == "userId"
+
+    def test_a_model_kind_without_rename_returns_the_name(self):
+        """Only a struct renames, so every other kind is its own key."""
+        assert get_encode_name(RenameCamel, "some_field", known_struct_type="dataclass") == "some_field"
+
+    def test_a_known_struct_type_skips_the_kind_lookup(self):
+        assert get_encode_name(AliasedField, "x", known_struct_type="struct") == "userName"

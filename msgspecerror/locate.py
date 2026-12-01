@@ -135,33 +135,43 @@ _OBJECT_MODEL_KINDS = ('struct', 'dataclass', 'attrs')
 _MAX_SNAPSHOT_DEPTH = 32
 
 
-def _snapshot_field_names(model, model_kind):
+def _snapshot_fields(model, model_kind):
     """
-    List the attributes an object model reads, or None when they can not be used.
+    List the fields of an object model: the attribute to read, and the key.
 
-    A struct may rename its fields for the encoded form (`rename='camel'`). The
-    error location names the attribute while a dict is decoded by the encoded
-    name, and a snapshot can only be keyed one way, so a renamed struct is
-    refused here and the caller keeps its old behaviour. A dataclass and an
-    attrs class have no rename: the attribute name is the key.
+    A repair validates the snapshot again the way msgspec reads a dict, so the
+    key is the name a decoded mapping of this model is read by: a struct's
+    encode name, a dataclass' or an attrs class' field name.
+
+    msgspec reads a source object by the Python field name and, when the object
+    holds no such attribute, by the encode name: the attribute that is read is
+    what the path then names, so both names are needed. They are one name for
+    most models, and then this function returns the names as they are.
 
     Args:
         model (type): The model to read
         model_kind (str): Its kind, as `is_struct_like()` names it
 
     Returns:
-        tuple[str] | None: The attribute names, or None when this kind has none,
-            the kind-specific attribute is missing, or the names can not be used
-            as dict keys
+        tuple[str] | dict[str, str] | None: The names in declaration order, when
+            the attribute and the key of every field agree; else a map of the
+            attribute to read to the key to store it under; None when this kind
+            has no fields, or its kind-specific attribute is missing
     """
     model_class = unwrap_model(model)
     if model_kind == 'struct':
         names = getattr(model_class, '__struct_fields__', None)
         encoded = getattr(model_class, '__struct_encode_fields__', None)
-        if not names or encoded is None or tuple(names) != tuple(encoded):
-            # Renamed, or no fields at all
+        if not names or not encoded:
+            # No fields at all, or an msgspec without encode names
             return None
-        return tuple(names)
+        if names is encoded:
+            # No field is renamed, and msgspec hands back the same tuple for both
+            # names: nothing has to be built here. An msgspec that returned two
+            # equal tuples instead would fall through to the map below, which
+            # answers the same thing for one dict per model
+            return names
+        return dict(zip(names, encoded))
     if model_kind == 'dataclass':
         # `__dataclass_fields__` also holds the `ClassVar` and `InitVar` pseudo
         # fields, which msgspec decodes neither of. A real field is marked by the
@@ -235,6 +245,13 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
     attributes into a dict first sidesteps both: the engine repairs the dict it
     owns, and the caller's object is never touched.
 
+    The dict is keyed by the name msgspec reads a mapping by, so a struct with
+    renamed fields can be repaired too. The attribute read for a field is the
+    one msgspec reads it by, in the same order: the Python field name first, and
+    the encode name when the object holds no such attribute. Nothing else is
+    read, so every value in the snapshot sits under a key the decode reads, and
+    none is moved to a field the input never named.
+
     A field whose typehint is an object model is read the same way, so a nested
     object is repaired too instead of failing the whole document.
 
@@ -248,8 +265,8 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
             against an object that holds itself. Defaults to None
 
     Returns:
-        dict | None: `{field_name: value}`, or None when the object can not be
-            read this way and the caller has to keep its old behaviour
+        dict | None: The attribute values by key, or None when the object can
+            not be read this way and the caller has to keep its old behaviour
     """
     if model_kind not in _OBJECT_MODEL_KINDS:
         # A dict model, a sequence model, a scalar: the data is not read by
@@ -265,8 +282,8 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
         # module, so no list of them has to be kept up to date. A user class is
         # never in it, and a container subclass was caught above.
         return None
-    names = _snapshot_field_names(model, model_kind)
-    if names is None:
+    fields = _snapshot_fields(model, model_kind)
+    if not fields:
         return None
     if depth > _MAX_SNAPSHOT_DEPTH:
         return None
@@ -277,12 +294,23 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
 
     copied = {}
     snapshot = {}
-    for name in names:
+    # A renamed field has two names: the attribute msgspec reads, and the key it
+    # is stored under. Every other field reads and stores the same name, and the
+    # plain tuple of names is walked as it is
+    pairs = fields.items() if type(fields) is dict else ((name, name) for name in fields)
+    for name, key in pairs:
         try:
             value = getattr(obj, name)
         except AttributeError:
-            # The attribute is missing, the decode reports that field as missing
-            continue
+            if name == key:
+                # The attribute is missing, the decode reports that field as missing
+                continue
+            try:
+                value = getattr(obj, key)
+            except AttributeError:
+                # msgspec reads the encode name when the object has no attribute
+                # by the field name, and that one is missing too
+                continue
         value_type = type(value)
         if value_type.__module__ == 'builtins':
             # Every builtin type lives in that module, so no list of them has to
@@ -290,20 +318,20 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
             # a repair deletes from the containers it walks; every other builtin
             # value is a scalar and is taken as it is.
             if value_type is dict or value_type is list:
-                snapshot[name] = _copy_containers(value, copied)
+                snapshot[key] = _copy_containers(value, copied)
             else:
-                snapshot[name] = value
+                snapshot[key] = value
             continue
         if _is_writable_mapping(value) or _is_writable_sequence(value):
             # A container subclass, which the engine writes into all the same:
             # decided by the engine's own predicates rather than by its exact type
-            snapshot[name] = _copy_containers(value, copied)
+            snapshot[key] = _copy_containers(value, copied)
             continue
         # Only a value from outside the builtin module can be an object model, and
         # only then is the typehint worth looking up: it walks the class for
         # every annotation
         try:
-            typehint = get_field_typehint(model, name, known_struct_type=model_kind)
+            typehint = get_field_typehint(model, key, known_struct_type=model_kind)
         except AttributeError:
             typehint = None
         if typehint is not None:
@@ -311,9 +339,9 @@ def _attribute_snapshot(obj, model, model_kind, depth=0, seen=None):
             if child_kind in _OBJECT_MODEL_KINDS:
                 nested = _attribute_snapshot(value, typehint, child_kind, depth + 1, seen)
                 if nested is not None:
-                    snapshot[name] = nested
+                    snapshot[key] = nested
                     continue
-        snapshot[name] = _copy_containers(value, copied)
+        snapshot[key] = _copy_containers(value, copied)
     # No attribute was readable: a scalar, or an object of another shape
     return snapshot or None
 
