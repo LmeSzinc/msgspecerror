@@ -31,11 +31,11 @@ from .parse_error import (
 from .parse_model import get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
 from .parse_path import (
-    _DICT_KEY, _DICT_VALUE, _parse_error_path, _path_split, _peel_text, _render_loc
+    _DICT_KEY, _DICT_VALUE, _parse_error_path, _peel_text, _render_loc
 )
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 from .repair import _resolve_union_member
-from .resolve_loc import read_alias_name
+from .resolve_loc import read_level
 
 T = TypeVar('T')
 
@@ -246,51 +246,6 @@ def _unresolved_detail(error, loc):
         loc_resolved=loc_resolved)
 
 
-def _read_alias_level(text, part, obj, origin, args, options, error_type, is_last):
-    """
-    Read the declared name the path text spells for one segment
-
-    msgspec writes a field into a path by its encode name, whole, so a name that
-    holds `.` or `[` is written as text that reads like structure and the split
-    cuts it apart. A level that holds no entry for the segment is where that
-    shows: the text of the level is asked which declared name it spelled.
-
-    Only a segment the level holds no entry for is read this way. A segment the
-    level does hold is what the split made of it, and a segment a missing or an
-    unknown field error names is spelled in the message body, not in the path.
-
-    Args:
-        text (str): Path text of the current level, the `.` in front of a name
-            included
-        part (int | str | object): Segment the level was asked for
-        obj (Any): Raw data at the current level
-        origin (Any): Origin of the typehint of the level
-        args (tuple | None): Args of that typehint, None for a bare type
-        options (dict): Options of the equivalent `msgspec.convert` call
-        error_type (ErrorType): Type of the error being walked. Defaults to None,
-            read as "no such name"
-        is_last (bool): Whether the segment is the last of the location
-
-    Returns:
-        tuple[str, str] | None: The name the text spells and the text of the
-            levels below it, or None when the segment is not one the text cut
-    """
-    if not text or type(part) is not str:
-        return None
-    if is_last and (error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD):
-        # The name is written in the message body, so the path text does not
-        # spell it and nothing here can put it back together
-        return None
-    if _is_mapping(obj):
-        if part in obj:
-            # The level holds the segment as a key, so the split read it right
-            return None
-        return read_alias_name(text, origin, args, obj)
-    if not options.get('from_attributes') or hasattr(obj, part):
-        return None
-    return read_alias_name(text, origin, args, obj, by_attribute=True)
-
-
 def _resolve_loc(loc, data, model, options, error_type=None, text=''):
     """
     Resolve the placeholders of an error location against the raw data.
@@ -328,11 +283,16 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
     obj = data
     value = data
     parts = list(loc)
+    # A missing field and an unknown field are reported by naming the field, so
+    # the trailing segment of such a message is that name, whatever it spells.
+    # The error type is the same for every level, so it is read once here
+    named_in_the_body = error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD
+    unknown_field = error_type is _UNKNOWN_FIELD
     # The segments that are in the location but not in the text: a missing field
     # and an unknown field are named in the message body, and a dict key is
     # named outside the path. A reading rebuilds the levels below from the text,
     # so those segments stay after the ones the text spells
-    if error_type is _MISSING_FIELD or error_type is _UNKNOWN_FIELD:
+    if named_in_the_body:
         tail = tuple(loc[-1:])
     elif loc and loc[-1] is _DICT_KEY:
         tail = (_DICT_KEY,)
@@ -347,14 +307,20 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
         # A name that holds `.` or `[` is written into the path whole, so the
         # split read it as structure. A segment this level holds no entry for is
         # where that shows: the text says which declared name it spelled, and the
-        # walk goes on with the name and the text of the levels below it
-        reading = _read_alias_level(text, part, obj, origin, args, options, error_type, is_last)
+        # walk goes on with the name and the segments of the levels below it. A
+        # segment a missing or an unknown field error names is spelled in the
+        # message body instead, so the text does not spell it
+        reading = None
+        if not (is_last and named_in_the_body):
+            by_attribute = not _is_mapping(obj)
+            if not by_attribute or options.get('from_attributes'):
+                reading = read_level(text, part, obj, origin, args, by_attribute=by_attribute)
         if reading is not None:
             # The name is this segment, so it is consumed by this round. What
             # follows it is the levels the text spells below, and a segment the
             # message writes outside the path stays the trailing segment it is
-            name, rest = reading
-            parts[:] = [*_path_split(rest), *tail]
+            name, segments = reading
+            parts[:] = [*segments, *tail]
             part = name
             is_last = not parts
         # The kind of the model the segment is read against, named after the
@@ -442,8 +408,8 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
                 # A name here is a mismatch, even if the data happens to be a
                 # dict that holds that key.
                 return NODEFAULT
-            if is_last and error_type is _UNKNOWN_FIELD \
-                    and has_field(origin, part, known_struct_type=model_kind, unwrap=False):
+            if is_last and unknown_field and has_field(
+                    origin, part, known_struct_type=model_kind, unwrap=False):
                 # A field name is declared by the origin class, the type
                 # arguments of an alias change no name. msgspec reports an
                 # unknown field by the key it could not read, and a key the

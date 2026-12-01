@@ -18,11 +18,11 @@ from .parse_error import (
 )
 from .parse_model import get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
-from .parse_path import _DICT_KEY, _DICT_VALUE, _path_split, _peel_text, _render_loc
+from .parse_path import _DICT_KEY, _DICT_VALUE, _peel_text, _render_loc
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
-from .resolve_loc import read_alias_name
+from .resolve_loc import read_level
 
 
 # Returned in place of an error when the location contradicts the model. It is
@@ -429,8 +429,11 @@ def _repair_once(
     # The trailing segment the text does not spell: a missing field and an
     # unknown field are named in the message body, and a dict key is named
     # outside the path. A splice replaces the segments the text spells, so those
-    # segments go back after it
-    if error.type is _MISSING_FIELD or error.type is _UNKNOWN_FIELD:
+    # segments go back after it. The error type is the same for every level, so
+    # it is read once here
+    named_in_the_body = error.type is _MISSING_FIELD or error.type is _UNKNOWN_FIELD
+    unknown_field = error.type is _UNKNOWN_FIELD
+    if named_in_the_body:
         tail = tuple(loc[-1:])
     elif loc[-1] is _DICT_KEY:
         tail = (_DICT_KEY,)
@@ -463,13 +466,11 @@ def _repair_once(
         # The trailing segment of a missing or an unknown field is named in the
         # message body instead, so the text does not spell it and nothing here
         # may replace it
-        named_in_the_body = is_last and error.type in (_MISSING_FIELD, _UNKNOWN_FIELD)
-        if text and not named_in_the_body and type(part) is str \
-                and _is_mapping(obj) and part not in obj:
-            reading = read_alias_name(text, model_origin, model_args, obj)
+        if not (is_last and named_in_the_body) and _is_mapping(obj):
+            reading = read_level(text, part, obj, model_origin, model_args)
             if reading is not None:
-                name, rest = reading
-                loc[i:] = [name, *_path_split(rest), *tail]
+                name, segments = reading
+                loc[i:] = [name, *segments, *tail]
                 reported = reported[:i] + tuple(loc[i:])
                 error.loc = reported
                 part = name
@@ -479,8 +480,7 @@ def _repair_once(
             # The error path points into one member of the union, the kind comes
             # back with it: naming it is what found the member. An unknown field
             # is named by no member, so the tag in the data picks it instead.
-            member = _resolve_union_member(
-                model_args, part, obj, unknown_field=error.type is ErrorType.UNKNOWN_FIELD)
+            member = _resolve_union_member(model_args, part, obj, unknown_field=unknown_field)
             if member is NODEFAULT:
                 # The path segment doesn't match any member of the union
                 if not _pop_last_collection(last_collection_data, last_collection_key, undo):
@@ -666,8 +666,7 @@ def _repair_once(
                     # The field at this position may itself hold an array with more
                     # items than its own model reads
                     if error.type is ErrorType.ARRAY_LENGTH_CONSTRAINT:
-                        item_model = _get_index_model(
-                            model_origin, model_args, part, known_struct_type=model_kind)
+                        item_model = _get_index_model(model_origin, model_args, part, known_struct_type=model_kind)
                         try:
                             current = obj[part]
                         except IndexError:
@@ -700,8 +699,7 @@ def _repair_once(
                 # alone on purpose: the array itself can not lose an item, so a
                 # value that can not be repaired inside it drops the object that
                 # holds the array, not one of its fields.
-                item_model = _get_index_model(
-                    model_origin, model_args, part, known_struct_type=model_kind)
+                item_model = _get_index_model(model_origin, model_args, part, known_struct_type=model_kind)
                 if item_model is not NODEFAULT:
                     try:
                         obj = obj[part]

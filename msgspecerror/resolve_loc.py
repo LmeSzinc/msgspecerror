@@ -23,10 +23,17 @@ name is the text of the levels below, and it is split the way a whole path is.
 `read_alias_name()` is that asking, done for a caller that holds the model of the
 level: it collects the names the model declares, reads the text against them, and
 hands back the one reading the data confirms.
+
+`read_level()` is one level of a walk. It answers a level the data holds no entry
+for with the name the text spells, and leaves every other level as the split made
+it. It judges no value: a value that fails validation says the model could not
+read it, not that the input meant the other name, so a level two readings fit is
+not guessed at.
 """
 from typing import Union
 
 from .parse_model import get_field_names
+from .parse_path import _path_split
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 
 
@@ -138,3 +145,50 @@ def read_alias_name(text, model_origin, model_args, obj, by_attribute=False):
     if len(readings) != 1:
         return None
     return readings[0]
+
+
+def read_level(text, part, obj, model_origin, model_args, by_attribute=False):
+    """
+    Walk one level of a location and answer where it lands
+
+    The levels below are answered as segments, already split, so a caller holds
+    no path text at all: it appends what this returns and walks on.
+
+    A segment the level holds an entry for is what the split made of it, even
+    when the text spells a declared name past that segment: both readings fit the
+    text, and nothing in it says which one msgspec wrote. A level the data holds
+    no entry for is where a cut name shows, and one name is the whole answer
+    there.
+
+    No value is judged here. A value that fails validation only says the model
+    could not read it, not that the input meant the other name, and a repair that
+    moved a value to the other name would be writing where the input never
+    pointed.
+
+    Args:
+        text (str): Path text of the current level, the `.` in front of a name
+            included
+        part (int | str | object): Segment the blind split produced
+        obj (Any): Raw data at the level
+        model_origin (Any): Origin of the typehint of the level
+        model_args (tuple | None): Args of that typehint, None for a bare type
+        by_attribute (bool): False by default, the level is read by key. True for
+            a source object, whose fields are read by attribute name
+
+    Returns:
+        tuple[str, tuple] | None: The name the text spells and the segments of
+            the levels below it, or None when the level is walked as the split
+            made it
+    """
+    if type(part) is not str or not text:
+        return None
+    if by_attribute:
+        if hasattr(obj, part):
+            return None
+    elif part in obj:
+        return None
+    reading = read_alias_name(text, model_origin, model_args, obj, by_attribute)
+    if reading is None:
+        return None
+    name, below = reading
+    return name, tuple(_path_split(below))
