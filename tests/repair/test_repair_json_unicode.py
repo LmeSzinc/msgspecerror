@@ -31,7 +31,7 @@ class TestLoadJsonWithDefaultUTF8:
         assert len(errors) == 1
         assert errors[0].loc == ()  # Root-level error
         assert errors[0].type == ErrorType.UNICODE_DECODE_ERROR
-        assert 'utf-8' in errors[0].msg  # Check that the error message contains "utf-8"
+        assert 'utf-8' in errors[0].msg.lower()  # The codec text or the fixed text of 0.23.0
 
     def test_utf_error_strict_repairable_model(self):
         """
@@ -46,7 +46,7 @@ class TestLoadJsonWithDefaultUTF8:
         assert len(errors) == 1
         assert errors[0].loc == ()  # Root-level error
         assert errors[0].type == ErrorType.UNICODE_DECODE_ERROR
-        assert 'utf-8' in errors[0].msg
+        assert 'utf-8' in errors[0].msg.lower()
 
     # --- 'replace' mode tests ---
 

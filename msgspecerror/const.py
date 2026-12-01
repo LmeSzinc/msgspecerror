@@ -52,11 +52,22 @@ MSGSPEC_0_19_PLUS = MSGSPEC_MAJOR_VERSION >= (0, 19)
 # rejection can carry is decided by this flag alone.
 MSGSPEC_0_22_PLUS = MSGSPEC_MAJOR_VERSION >= (0, 22)
 
+# msgspec 0.23 is the first release that reports an invalid utf-8 byte in a JSON
+# or MessagePack string as a `DecodeError` holding `MSG_INVALID_UTF8`, so the
+# codec name, the offending byte and its position are gone from the message.
+# Before it the codecs raised the `UnicodeDecodeError` themselves, and that
+# exception is what the msgpack fast fixup locates the failing string by. The
+# text is fixed by a released version, so the repair decides on the exception it
+# actually caught and this flag only documents and tests the shape.
+MSGSPEC_0_23_PLUS = MSGSPEC_MAJOR_VERSION >= (0, 23)
+MSG_INVALID_UTF8 = 'Invalid UTF-8 encoded string'
+
 # Errors a call into msgspec may raise on bad input. Both codec directions are
 # listed: a bytes payload is decoded to str (UnicodeDecodeError on an invalid
-# utf-8 byte), while a str payload is encoded to utf-8 first, because the
-# parsers scan bytes (UnicodeEncodeError on a lone surrogate). UnicodeEncodeError
-# is also an ENCODE_ERRORS member, the two tuples overlap on purpose.
+# utf-8 byte before 0.23.0, a DecodeError holding the same verdict from 0.23.0
+# on), while a str payload is encoded to utf-8 first, because the parsers scan
+# bytes (UnicodeEncodeError on a lone surrogate). UnicodeEncodeError is also an
+# ENCODE_ERRORS member, the two tuples overlap on purpose.
 DECODE_ERRORS = (ValidationError, DecodeError, UnicodeDecodeError, UnicodeEncodeError)
 ENCODE_ERRORS = (EncodeError, UnicodeEncodeError)
 MAXIMUM_REPAIR = 100
@@ -196,6 +207,31 @@ class ErrorType(str, Enum):
         ``str`` at the current JSON decode position, but the next JSON token
         has a different type. The token is identified by peeking its first
         character and skipped with ``json_skip`` before the error is raised.
+    """
+
+    UNHASHABLE_VALUE = "UNHASHABLE_VALUE"
+    """
+    Format: "Expected a hashable value, got `<type>` - at <Path>"
+
+    === Added in 0.23.0 ===
+    Examples:
+    - "Expected a hashable value, got `list` - at `$[0]`"
+      (a JSON array item decoded into a `set`)
+    - "Expected a hashable value, got `dict` - at `$[0]`"
+      (a JSON object item decoded into a `set`)
+    - "Expected a hashable value, got `list` - at `key` in `$`"
+      (convert: a mapping key converted to `list`)
+
+    Triggered by:
+    1.  **Set Item**: An item of a `set` / `frozenset` target can not be hashed,
+        in both the JSON and the MessagePack decoder and in `msgspec.convert()`.
+        The message names the type of the item, never the target type.
+    2.  **Converted Key**: A key `msgspec.convert()` produced for a `dict`
+        target is not hashable, e.g. a tuple key converted to `list[int]`.
+
+    Before 0.23.0 both cases leaked a bare `TypeError` from `PySet_Add` /
+    `PyDict_SetItem`, which is neither a `ValidationError` nor a
+    `DecodeError`.
     """
 
     # ======================================================================
@@ -453,6 +489,19 @@ class ErrorType(str, Enum):
     - A str payload holding a lone surrogate, msgspec encodes the payload to
       utf-8 before parsing it, so the resulting UnicodeEncodeError is the same
       bad-input class as an invalid utf-8 byte sequence
+
+    === Changed in 0.23.0 ===
+    Format: "Invalid UTF-8 encoded string"
+    The JSON and MessagePack decoders report an invalid utf-8 byte inside a
+    string value or a string key as a `DecodeError` holding this fixed text, so
+    the codec name, the offending byte and its position are gone from the
+    message. An untyped decode reports it too, it reads every string the payload
+    holds. A bad byte outside a string is still a syntax error, and a MessagePack
+    `bin` / `ext` payload is bytes, so it is never decoded as text. The word
+    `utf-8` is upper case there, unlike the codec text below.
+    `msgspec.toml.decode()` still reports the codec text: it decodes the payload
+    in Python before parsing, and msgspec wraps the resulting
+    `UnicodeDecodeError` in a `DecodeError` whose message is unchanged.
     """
 
     JSON_MALFORMED = "JSON_MALFORMED"

@@ -2,7 +2,7 @@ from typing import Any, Tuple, Union
 
 from msgspec import NODEFAULT, UNSET, Struct, field, to_builtins
 
-from .const import MSGSPEC_0_22_PLUS, ErrorType
+from .const import MSG_INVALID_UTF8, MSGSPEC_0_22_PLUS, ErrorType
 from .parse_ctx import ErrorCtx, KEY_got, get_length_ctx, get_number_ctx, get_pattern_ctx
 from .parse_path import _DICT_KEY, KEY_at, KEY_at_check, KEY_at_key_in, _parse_error_path, _render_loc
 
@@ -261,6 +261,34 @@ def _make_error(error, error_type, ctx=NODEFAULT, expected=None, loc=None):
     return err
 
 
+def is_invalid_utf8_decode_error(error):
+    """
+    Check whether a `DecodeError` carries the invalid utf-8 verdict msgspec
+    0.23.0 reports.
+
+    The JSON and MessagePack decoders used to raise the `UnicodeDecodeError` of
+    the codec itself, which carries the offending bytes and their position. From
+    0.23.0 they raise a plain `DecodeError` holding the fixed text
+    `MSG_INVALID_UTF8` instead, so the message is the only thing left to read.
+
+    A caller keeps its `except UnicodeDecodeError` clause untouched and asks this
+    from its `except DecodeError` clause, so a payload is repaired the same way
+    on both sides of the release.
+
+    Only the message is compared: the clause that calls this has already caught
+    a `DecodeError`, so testing the type again would decide the same question
+    twice. A `DecodeError` built by `PyErr_SetString` holds one string argument,
+    so `str()` is the message the decoder wrote.
+
+    Args:
+        error (DecodeError): The decode failure the caller caught
+
+    Returns:
+        bool: True when the payload held a byte sequence that is not utf-8
+    """
+    return str(error) == MSG_INVALID_UTF8
+
+
 def get_error_type(error, loc=None):
     """
     Parse error message and return ErrorInfo with type and context set.
@@ -284,6 +312,17 @@ def get_error_type(error, loc=None):
 
     # Group 1: Expected ... errors
     if error.startswith('Expected'):
+        # "Expected a hashable value, got `list` - at `$[0]`"
+        # The part before `got` is a sentence, not a type name, so the generic
+        # split below would read it as `expected` and the item type as the
+        # remainder. The item type is the `got` side here.
+        if error.startswith('Expected a hashable value, got `'):
+            _, sep, after = error.partition('got `')
+            got, sep, _ = after.partition('`')
+            if sep:
+                return _make_error(error, ErrorType.UNHASHABLE_VALUE, ErrorCtx(got=got))
+            return _make_error(error, ErrorType.UNHASHABLE_VALUE)
+
         # parse expected
         _, sep, right = error.partition('`')
         if sep:
@@ -433,6 +472,11 @@ def get_error_type(error, loc=None):
     # ENCODE_ERROR: "Can't encode <obj> longer than 2**32 - 1"
     if error.startswith("Can't encode "):
         return ErrorInfo(msg=error, type=ErrorType.ENCODE_ERROR)
+
+    # 0.23.0: an invalid utf-8 byte in a JSON / MessagePack payload is a
+    # `DecodeError` with this fixed text, it was a `UnicodeDecodeError` before
+    if error == 'Invalid UTF-8 encoded string':
+        return ErrorInfo(msg=error, type=ErrorType.UNICODE_DECODE_ERROR)
 
     # UNICODE_DECODE_ERROR: a codec rejected the unicode of the input.
     # - "'<codec>' codec can't decode byte <byte>..."      invalid start / continuation byte

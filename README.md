@@ -329,11 +329,12 @@ The repair logic of load_json_with_default:
 5. On dict value error, validates again to find the failing value, then deletes the pair (or repairs it with a guessed default when `guess_default=True`); a pair whose nested data can't be repaired is deleted too
 6. On dict key error, validates again to find the failing key, then attempts 1 & 2; removes the key if repair fails
 7. On list element error, finds the element by index, then deletes the element (or repairs it with a guessed default when `guess_default=True`); an element whose nested data can't be repaired is deleted too
-8. On `UnicodeDecodeError`, attempts manual decoding and re-validation
+8. On an invalid utf-8 payload, attempts manual decoding and re-validation
    - `utf8_error=='strict'`: Treats a unicode error as a root-path error, attempts default construction of the root model. You may lose all data because of one unicode error.
    - `utf8_error=='replace'`: Replaces invalid unicode with `�` (U+FFFD), most data will be parsed successfully.
    - `utf8_error=='ignore'`: Drops invalid unicode, most data will be parsed successfully, but you may lose some characters.
    - A `str` payload is encoded to utf-8 before parsing, so a lone surrogate fails there as a `UnicodeEncodeError`; it is repaired the same way, the surrogate becomes `�` or is dropped
+   - msgspec before 0.23.0 raises `UnicodeDecodeError` for a bad byte; from 0.23.0 the decoders raise a `DecodeError` holding `Invalid UTF-8 encoded string`. Both are recognized and repaired the same way
 9. Stops after 100 repair attempts
 
 It is recommended to set default values on every field in your model to ensure repair succeeds, so that `msgspec.NODEFAULT` is never returned.
@@ -473,7 +474,7 @@ DECODE_ERRORS = (ValidationError, DecodeError, UnicodeDecodeError, UnicodeEncode
 
 Note: use `except DECODE_ERRORS as e:` rather than `except msgspec.ValidationError as e:` to catch exceptions.
 
-msgspecerror can wrap more error types into an ErrorInfo object, such as the `UnicodeDecodeError` from invalid utf-8 in a bytes payload, and the `UnicodeEncodeError` from a lone surrogate in a str payload (msgspec encodes the payload to utf-8 before parsing it).
+msgspecerror can wrap more error types into an ErrorInfo object, such as the invalid utf-8 of a bytes payload (a `UnicodeDecodeError` before msgspec 0.23.0, a `DecodeError` holding `Invalid UTF-8 encoded string` from 0.23.0 on), and the `UnicodeEncodeError` from a lone surrogate in a str payload (msgspec encodes the payload to utf-8 before parsing it).
 
 ```python
 import msgspec
@@ -581,6 +582,17 @@ All `ErrorType` enum members and their corresponding error message formats. `<Pa
   1. **Tag Value Mismatch** (JSON): The tag field value in a tagged union has the wrong JSON token type
   2. **Map Key Mismatch** (convert): A dict key in `msgspec.convert()` is not a string — the target type (Struct/TypedDict/dataclass) only has string field names
   3. **Token Type Mismatch** (JSON): The decoder expects an `int` or `str` at the current JSON decode position, but the next JSON token has a different type
+
+**`UNHASHABLE_VALUE`** — Value can not be hashed (0.23.0+)
+- Format: `` Expected a hashable value, got `<type>` - at <Path> ``
+- Examples:
+  - `` Expected a hashable value, got `list` - at `$[0]` `` (a JSON array item decoded into a `set`)
+  - `` Expected a hashable value, got `dict` - at `$[0]` `` (a JSON object item decoded into a `set`)
+  - `` Expected a hashable value, got `list` - at `key` in `$` `` (convert: a mapping key converted to `list`)
+- Triggered by:
+  1. **Set Item**: An item of a `set` / `frozenset` target can not be hashed, in the JSON and MessagePack decoders and in `msgspec.convert()`
+  2. **Converted Key**: A key `msgspec.convert()` produced for a `dict` target is not hashable (e.g. a tuple key converted to `list[int]`)
+- Before 0.23.0 both cases leaked a bare `TypeError` instead
 
 ### 4.2 Group 2: Structural Errors
 
@@ -727,6 +739,10 @@ All `ErrorType` enum members and their corresponding error message formats. `<Pa
 - Triggered by:
   - A bytes payload containing invalid unicode
   - A str payload holding a lone surrogate: msgspec encodes the payload to utf-8 before parsing it, so the failure is the same bad-input class
+- Changed in 0.23.0: the JSON and MessagePack decoders report an invalid utf-8 byte inside a string value or key as a `DecodeError` with the fixed text `"Invalid UTF-8 encoded string"`, so the codec name, the offending byte and its position are gone from the message
+  - An untyped decode reports it too, it reads every string the payload holds
+  - A bad byte outside a string is still a JSON syntax error, and a MessagePack `bin` / `ext` payload is bytes, never text
+  - `msgspec.toml.decode()` still reports the codec text, it decodes the payload in Python before parsing
 
 **`JSON_MALFORMED`** — JSON is malformed
 - Format: `"JSON is malformed: <reason> (byte <pos>)"`
@@ -806,12 +822,14 @@ print(errors)
 #                 loc_resolved=True)]
 ```
 
-### 5.3 Auto-repair may be slow on a large msgpack with multiple UnicodeDecodeErrors
+### 5.3 Auto-repair may be slow on a large msgpack with multiple invalid strings
 
 Since msgpack is binary data, it cannot be directly converted to str to repair invalid unicode.
 
-1. On `UnicodeDecodeError`, msgspecerror first enters fast repair mode: it locates the offending unicode bytes, and if the byte region belongs to a msgpack string and occurs only once, performs a precise repair.
-2. If the fast repair still leaves `UnicodeDecodeError`, or random binary content collides with the invalid unicode bytes, it enters slow repair mode that manually parses the msgpack structure to find and repair each string.
+1. Before msgspec 0.23.0 the payload fails with a `UnicodeDecodeError`, and msgspecerror first enters fast repair mode: it locates the offending unicode bytes, and if the byte region belongs to a msgpack string and occurs only once, performs a precise repair.
+2. If the fast repair still leaves the payload undecodable, or random binary content collides with the invalid unicode bytes, it enters slow repair mode that manually parses the msgpack structure to find and repair each string.
+
+msgspec 0.23.0 reports the failure as a `DecodeError` holding a fixed text, with no offending bytes or position to search by, so the fast mode is skipped and the slow repair runs at once. The guarantee below is unchanged.
 
 The slow repair guarantees linear-time inspection of all string objects — no malicious input with excessive bad characters can cause repair overhead to explode. However, the slow repair is implemented in pure Python; if your input structure is very complex, repair performance may suffer.
 

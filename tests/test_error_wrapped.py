@@ -248,6 +248,9 @@ class TestUnicodeDecodeError:
         "'utf-8' codec can't encode character '\\ud800' in position 19: surrogates not allowed",
         "'utf-8' codec can't encode character '\\udfff' in position 0: surrogates not allowed",
         "'utf-8' codec can't encode characters in position 0-1: surrogates not allowed",
+        # === 0.23.0: JSON / MessagePack report an invalid utf-8 byte as a
+        # DecodeError holding this fixed text, without codec or position ===
+        "Invalid UTF-8 encoded string",
     ])
     def test_unicode_decode_error(self, msg):
         check(msg, ErrorType.UNICODE_DECODE_ERROR)

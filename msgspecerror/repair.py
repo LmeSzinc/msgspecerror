@@ -14,7 +14,7 @@ from .locate import (
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked,
-    _parse_msgspec_error_with_path, parse_msgspec_error
+    _parse_msgspec_error_with_path, is_invalid_utf8_decode_error, parse_msgspec_error
 )
 from .parse_model import (
     get_encode_name, get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
@@ -1265,7 +1265,7 @@ def load_json_with_default(
         model_or_decoder: The target type to decode into, or a ``msgspec.json.Decoder`` instance,
             which decodes the payload as it is. A ``msgspec.msgpack.Decoder`` is rejected with TypeError.
         utf8_error: The error handling scheme to use for the handling of decoding errors.
-            - "strict", any UnicodeDecodeError will be treated as root level error and generate a root level default.
+            - "strict", any invalid utf-8 payload will be treated as root level error and generate a root level default.
                 You may lose tons of useful data because of one unicode error.
             - "replace", replace error bytes with � (U+FFFD, '\uFFFD', \xef\xbf\xbd).
                 Most data will be preserved, but you may have a U+FFFD in string.
@@ -1341,8 +1341,14 @@ def load_json_with_default(
                 # collateral, the typed one is the real one, so report it.
                 return _handle_root_error(model, e, guess_default=guess_default)
             except DecodeError as error:
-                # Malformed json, which is the real error even when the typed
-                # decode stopped earlier on a type mismatch
+                # 0.23.0 reports an invalid utf-8 byte as a plain `DecodeError`
+                # holding a fixed text. It is repaired like the codec error of an
+                # older msgspec; anything else is malformed json, the real error
+                # even when the typed decode stopped earlier on a type mismatch
+                if is_invalid_utf8_decode_error(error) and utf8_error in ['replace', 'ignore']:
+                    data, new_errors = _handle_json_unicode_repair(data, utf8_error=utf8_error)
+                    collected_errors.extend(new_errors)
+                    continue
                 return _handle_root_error(model, error, guess_default=guess_default)
             except UnicodeDecodeError as error:
                 if utf8_error in ['replace', 'ignore']:
@@ -1363,6 +1369,12 @@ def load_json_with_default(
             collected_errors.extend(new_errors)
             return raw_obj, collected_errors
         except DecodeError as error:
+            # See the inner handler: the 0.23.0 verdict is repaired, every other
+            # decode failure is a root error
+            if is_invalid_utf8_decode_error(error) and utf8_error in ['replace', 'ignore']:
+                data, new_errors = _handle_json_unicode_repair(data, utf8_error=utf8_error)
+                collected_errors.extend(new_errors)
+                continue
             return _handle_root_error(model, error, guess_default=guess_default)
         except UnicodeDecodeError as error:
             if utf8_error in ['replace', 'ignore']:
@@ -1420,12 +1432,15 @@ def load_msgpack_with_default(
     """
     Decodes bytes, substituting defaults for fields that fail validation or have invalid unicode.
 
-    When a ``UnicodeDecodeError`` is encountered, a two-level repair strategy
-    is used:
+    When a payload with invalid UTF-8 is encountered, a two-level repair
+    strategy is used:
 
     1. **Fast fix** — locate the exact string that failed (via
        ``fixup_msgpack_unicode_fast``) and fix it with the requested
-       *utf8_error* handler.
+       *utf8_error* handler. That search reads the offending bytes and their
+       position off the ``UnicodeDecodeError`` of the codec, which msgspec
+       0.23.0 and later no longer raises: the payload fails with a
+       ``DecodeError`` holding a fixed text, and the repair starts at step 2.
     2. **Slow fallback** — if the fast method is ambiguous or the data still
        contains bad strings, the entire msgpack structure is walked once
        (O(N)) and every invalid string is repaired in a single pass.
@@ -1438,7 +1453,7 @@ def load_msgpack_with_default(
         model_or_decoder: The target type to decode into, or a ``msgspec.msgpack.Decoder`` instance,
             which decodes the payload as it is. A ``msgspec.json.Decoder`` is rejected with TypeError.
         utf8_error: The error handling scheme for invalid UTF-8 in string payloads.
-            - ``"strict"`` — any ``UnicodeDecodeError`` is treated as a root-level
+            - ``"strict"`` — any invalid utf-8 payload is treated as a root-level
               error and produces a root-level default.
             - ``"replace"`` (default) — replace error bytes with U+FFFD.
               Most data is preserved, but strings may contain the replacement
@@ -1493,15 +1508,22 @@ def load_msgpack_with_default(
     # of budget and a payload with two different invalid strings was answered
     # with a default object instead of the repaired one.
     for attempt in range(_MAX_UNICODE_ROUNDS):
-        if isinstance(error, UnicodeDecodeError):
+        # The codec's `UnicodeDecodeError` carries the offending bytes and their
+        # position, which is what the fast fixup searches by; the `DecodeError`
+        # of msgspec 0.23.0 carries neither, so the walk is its only repair
+        fast = isinstance(error, UnicodeDecodeError)
+        if fast or is_invalid_utf8_decode_error(error):
             # The payload holds bytes that are not utf-8
             if utf8_error not in ('replace', 'ignore'):
                 # strict or unknown → root error
                 result, errors = _handle_root_error(model, error, guess_default=guess_default)
                 errors.extend(unicode_errors)
                 return result, errors
-            data = _repair_msgpack_unicode(
-                data, error, attempt, utf8_error=utf8_error, spans=raw_spans)
+            if fast:
+                data = _repair_msgpack_unicode(
+                    data, error, attempt, utf8_error=utf8_error, spans=raw_spans)
+            else:
+                data = fixup_msgpack_unicode_slow(data, utf8_error=utf8_error, spans=raw_spans)
             unicode_errors.append(_collected_detail(parse_msgspec_error(error), True))
         elif isinstance(error, ValidationError):
             try:
@@ -1516,9 +1538,17 @@ def load_msgpack_with_default(
                     data, nested, attempt, utf8_error=utf8_error, spans=raw_spans)
                 unicode_errors.append(_collected_detail(parse_msgspec_error(nested), True))
             except DecodeError as nested:
-                result, errors = _handle_root_error(model, nested, guess_default=guess_default)
-                errors.extend(unicode_errors)
-                return result, errors
+                # 0.23.0 reports invalid utf-8 as a plain `DecodeError` holding a
+                # fixed text: no bytes and no position to locate the string by,
+                # so the slow walk is the only repair. Malformed msgpack, and a
+                # utf-8 verdict the caller wants reported, have no value to repair
+                if is_invalid_utf8_decode_error(nested) and utf8_error in ('replace', 'ignore'):
+                    data = fixup_msgpack_unicode_slow(data, utf8_error=utf8_error, spans=raw_spans)
+                    unicode_errors.append(_collected_detail(parse_msgspec_error(nested), True))
+                else:
+                    result, errors = _handle_root_error(model, nested, guess_default=guess_default)
+                    errors.extend(unicode_errors)
+                    return result, errors
             else:
                 # Most errors enter here: the payload reads as it is, the object
                 # is repaired in place. Only this path judges the object, and it
@@ -1548,9 +1578,14 @@ def load_msgpack_with_default(
         except UnicodeDecodeError as e:
             error = e
         except DecodeError as e:
-            result, errors = _handle_root_error(model, e, guess_default=guess_default)
-            errors.extend(unicode_errors)
-            return result, errors
+            if is_invalid_utf8_decode_error(e):
+                # The next round repairs it, or reports it per `utf8_error`
+                error = e
+            else:
+                # Malformed msgpack, there is no value to repair
+                result, errors = _handle_root_error(model, e, guess_default=guess_default)
+                errors.extend(unicode_errors)
+                return result, errors
 
     # Exhausted retries – shouldn't happen after the slow walker
     result = get_default(model, guess_default=guess_default, return_obj=True)

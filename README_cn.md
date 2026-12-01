@@ -329,11 +329,12 @@ load_json_with_default 的具体修复逻辑如下：
 5. 当字典中的某个值校验错误时，二次校验找出校验失败的值，然后删除该键值对（当 `guess_default=True` 时替换为推测的默认值）；如果该键值对内部的数据无法修复，也会被删除
 6. 当字典中的某个键校验错误时，二次校验找出校验失败的键，尝试 1 与 2 进行修复，如果修复失败则删除键。
 7. 当列表中的某个元素校验错误时，根据列表索引查找元素，然后删除该元素（当 `guess_default=True` 时替换为推测的默认值）；如果该元素内部的数据无法修复，也会被删除
-8. 当发生UnicodeDecodeError时，尝试手动解码再进行二次校验
+8. 当遇到非法 utf-8 负载时，尝试手动解码再进行二次校验
    - `utf8_error=='strict'`：unicode 错误将被视为根路径上的错误，会尝试默认构建根模型。你可能因为一个 unicode 错误而丢失全部数据。
    - `utf8_error=='replace'`：将错误的 unicode 替换为 `�`（U+FFFD），大部分数据将成功解析。
    - `utf8_error=='ignore'`：将错误的 unicode 丢弃，大部分数据将成功解析，但你可能丢失一些字符。
    - str 负载会先编码成 utf-8 再解析，因此孤立代理对会在这一步产生 `UnicodeEncodeError`；修复方式相同，代理对被替换为 `�` 或丢弃。
+   - msgspec 0.23.0 之前非法字节会报 `UnicodeDecodeError`；0.23.0 起解码器改为抛出携带 `Invalid UTF-8 encoded string` 的 `DecodeError`。两种形式都会被识别并以相同方式修复。
 9. 当修复次数超过100次时，停止修复
 
 建议校验模型中的每个字段都设置默认值，这样能确保自动修复成功，不会返回 `msgspec.NODEFAULT`。
@@ -473,7 +474,7 @@ DECODE_ERRORS = (ValidationError, DecodeError, UnicodeDecodeError, UnicodeEncode
 
 注意：你应该使用 `except DECODE_ERRORS as e:` 捕获异常，而不是 `except msgspec.ValidationError as e:` 捕获异常。
 
-msgspecerror 可以将更多错误类型封装进 ErrorInfo 对象，比如 bytes 负载里的非法 utf-8 产生的 `UnicodeDecodeError`，以及 str 负载里的孤立代理对产生的 `UnicodeEncodeError`（msgspec 会先把 str 负载编码成 utf-8 再解析）。
+msgspecerror 可以将更多错误类型封装进 ErrorInfo 对象，比如 bytes 负载中的非法 utf-8（msgspec 0.23.0 之前是 `UnicodeDecodeError`，0.23.0 起是携带 `Invalid UTF-8 encoded string` 的 `DecodeError`），以及 str 负载里的孤立代理对产生的 `UnicodeEncodeError`（msgspec 会先把 str 负载编码成 utf-8 再解析）。
 
 ```python
 import msgspec
@@ -581,6 +582,17 @@ print(msgspec.json.encode(error.to_log_dict()))
   1. **标签值不匹配**（JSON）：tagged union 中的标签字段具有错误的 JSON token 类型
   2. **映射键不匹配**（convert）：`msgspec.convert()` 中的字典键不是字符串——目标类型（Struct/TypedDict/dataclass）仅支持字符串字段名
   3. **Token 类型不匹配**（JSON）：解码器在当前位置期望 `int` 或 `str`，但下一个 JSON token 类型不符
+
+**`UNHASHABLE_VALUE`** — 值不可哈希（0.23.0+）
+- 格式：`` Expected a hashable value, got `<type>` - at <Path> ``
+- 示例：
+  - `` Expected a hashable value, got `list` - at `$[0]` ``（JSON 数组元素解码进 `set`）
+  - `` Expected a hashable value, got `dict` - at `$[0]` ``（JSON 对象元素解码进 `set`）
+  - `` Expected a hashable value, got `list` - at `key` in `$` ``（convert：映射键转换为 `list`）
+- 触发条件：
+  1. **集合元素**：`set` / `frozenset` 目标的元素不可哈希，JSON、MessagePack 解码器和 `msgspec.convert()` 都会触发
+  2. **转换后的键**：`msgspec.convert()` 为 `dict` 目标生成的键不可哈希（如 tuple 键转换为 `list[int]`）
+- 0.23.0 之前这两种情况会泄漏裸的 `TypeError`
 
 ### 4.2 第2组：结构错误
 
@@ -727,6 +739,10 @@ print(msgspec.json.encode(error.to_log_dict()))
 - 触发条件：
   - bytes 负载包含无效的 unicode
   - str 负载含孤立代理对：msgspec 会先把 str 负载编码成 utf-8 再解析，因此与 bytes 负载同属一类错误
+- 0.23.0 变更：JSON 和 MessagePack 解码器把字符串值或字符串键中的无效 utf-8 字节报告为带有固定文本 `"Invalid UTF-8 encoded string"` 的 `DecodeError`，消息中不再包含 codec 名、出错字节及其位置
+  - 无类型的解码也会报告它，它会读取负载中的每个字符串
+  - 字符串之外的无效字节仍然是 JSON 语法错误；MessagePack 的 `bin` / `ext` 负载是字节而非文本
+  - `msgspec.toml.decode()` 仍然报告 codec 文本，它在解析前于 Python 层解码负载
 
 **`JSON_MALFORMED`** — JSON 格式错误
 - 格式：`"JSON is malformed: <reason> (byte <pos>)"`
@@ -805,12 +821,14 @@ print(errors)
 #                 loc_resolved=True)]
 ```
 
-### 5.3 校验大型msgpack发生多个UnicodeDecodeError时，自动修复可能性能不佳
+### 5.3 校验大型msgpack发生多个非法字符串时，自动修复可能性能不佳
 
 因为 msgpack 是二进制数据，我们无法直接转换为 str 来处理错误的 unicode。
 
-1. 当发生 UnicodeDecodeError 时，msgspecerror 首先进入快速修复模式，查找发生错误的 unicode 字符，如果字符所在区域是 msgpack string 且只出现一次，那么对错误字符进行精确修复。
-2. 如果快速修复一次之后仍然发生 UnicodeDecodeError 或者有随机二进制内容与错误 unicode 字符发生碰撞，那么进入慢速修复模式。在慢速修复中手动解析 msgpack 寻找 string，逐个进行修复。
+1. 在 msgspec 0.23.0 之前，负载会以 `UnicodeDecodeError` 失败，msgspecerror 首先进入快速修复模式，查找发生错误的 unicode 字符，如果字符所在区域是 msgpack string 且只出现一次，那么对错误字符进行精确修复。
+2. 如果快速修复一次之后负载仍然无法解码，或者有随机二进制内容与错误 unicode 字符发生碰撞，那么进入慢速修复模式。在慢速修复中手动解析 msgpack 寻找 string，逐个进行修复。
+
+msgspec 0.23.0 起负载以携带固定文本的 `DecodeError` 失败，不再带有出错的字节和位置可供搜索，因此快速修复模式会被跳过，直接进入慢速修复。下文的线性时间保证不变。
 
 慢速修复模式保证了我们能够在线性时间内检查所有 string 对象，不会因恶意构造的含有大量错误字符的输入，而导致修复开销急剧膨胀。但是慢速修复模式终归是使用纯 python 实现的，如果你的输入内容结构非常复杂，自动修复可能性能不佳。
 

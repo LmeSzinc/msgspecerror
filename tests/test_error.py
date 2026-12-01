@@ -443,6 +443,47 @@ class TestTokenTypeMismatch:
         check(msg, ErrorType.TOKEN_TYPE_MISMATCH, ctx)
 
 
+class TestUnhashableValue:
+    """UNHASHABLE_VALUE — a set item or a converted dict key can't be hashed.
+
+    The message names the type of the offending value, so the name belongs to
+    `ctx.got`, not to `ctx.expected`: the text before `got` is a sentence.
+    """
+
+    @pytest.mark.parametrize("msg, ctx", [
+        # root-level set items, the path is the index in the array
+        ("Expected a hashable value, got `list` - at `$[0]`", ErrorCtx(got="list")),
+        ("Expected a hashable value, got `dict` - at `$[0]`", ErrorCtx(got="dict")),
+        # nested in a struct / a dict
+        ("Expected a hashable value, got `list` - at `$.items[2]`", ErrorCtx(got="list")),
+        ("Expected a hashable value, got `set` - at `$.s[0]`", ErrorCtx(got="set")),
+        # a converted dict key, the path is the `key in <Path>` form
+        ("Expected a hashable value, got `list` - at `key` in `$`", ErrorCtx(got="list")),
+        ("Expected a hashable value, got `list` - at `key` in `$[...]`", ErrorCtx(got="list")),
+        # a message without the closing backtick keeps the default context
+        ("Expected a hashable value, got `list", ErrorCtx()),
+    ])
+    def test_unhashable_value(self, msg, ctx):
+        check(msg, ErrorType.UNHASHABLE_VALUE, ctx)
+
+    def test_the_item_type_is_not_the_expected_type(self):
+        """The text before `got` is a sentence, it must not become `expected`."""
+        result = get_error_type("Expected a hashable value, got `list` - at `$[0]`")
+        assert result.ctx.expected is None
+        assert result.ctx.got == 'list'
+
+    def test_the_location_is_parsed(self):
+        """The path suffix is the same shape every other error uses."""
+        result = parse_msgspec_error("Expected a hashable value, got `list` - at `$.s[0]`")
+        assert result.loc == ('s', 0)
+
+    def test_a_typed_dict_key_is_marked(self):
+        """A converted key keeps the placeholder the path layer writes for it."""
+        result = parse_msgspec_error("Expected a hashable value, got `list` - at `key` in `$`")
+        assert result.loc == ('...key',)
+        assert _DICT_KEY not in result.loc
+
+
 # ======================================================================
 # Group 2: Structural Errors
 # ======================================================================

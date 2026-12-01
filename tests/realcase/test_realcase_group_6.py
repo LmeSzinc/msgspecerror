@@ -18,7 +18,7 @@ import msgspec.msgpack
 import pytest
 
 from msgspecerror import ErrorCtx, parse_msgspec_error
-from msgspecerror.const import MSGSPEC_0_22_PLUS, ErrorType
+from msgspecerror.const import MSGSPEC_0_22_PLUS, MSGSPEC_0_23_PLUS, ErrorType
 
 
 class TestWrappedErrorReal:
@@ -203,17 +203,22 @@ class TestUnicodeDecodeErrorReal:
     """UNICODE_DECODE_ERROR — triggered by invalid UTF-8 bytes
     being decoded as str via msgpack."""
 
+    # The codec raised `UnicodeDecodeError` itself before 0.23.0, which carries
+    # the offending byte and its position. From 0.23.0 the decoder raises a
+    # `DecodeError` holding the fixed text "Invalid UTF-8 encoded string".
+    EXPECTED = msgspec.DecodeError if MSGSPEC_0_23_PLUS else UnicodeDecodeError
+
     def test_msgpack_invalid_utf8(self):
-        """'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"""
-        with pytest.raises(UnicodeDecodeError) as exc_info:
+        """'utf-8' codec can't decode byte 0xff (before 0.23.0)"""
+        with pytest.raises(self.EXPECTED) as exc_info:
             msgspec.msgpack.decode(b'\xa2\xff\xfe', type=str)
         err = parse_msgspec_error(exc_info.value)
         assert err.type == ErrorType.UNICODE_DECODE_ERROR
         assert err.ctx == ErrorCtx()
 
     def test_msgpack_invalid_utf8_nested(self):
-        """'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"""
-        with pytest.raises(UnicodeDecodeError) as exc_info:
+        """'utf-8' codec can't decode byte 0xff (before 0.23.0)"""
+        with pytest.raises(self.EXPECTED) as exc_info:
             msgspec.msgpack.decode(
                 b'\x81\xa1n\xa2\xff\xfe',
                 type=Dict[str, str],

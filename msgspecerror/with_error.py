@@ -15,7 +15,7 @@ module is never imported by `repair.py`.
 """
 from typing import Any, Tuple, Type, TypeVar, Union, overload
 
-from msgspec import NODEFAULT, UNSET, ValidationError, convert
+from msgspec import NODEFAULT, UNSET, DecodeError, ValidationError, convert
 from msgspec.json import Decoder as JsonDecoder, decode as decode_json
 from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 
@@ -26,7 +26,7 @@ from .locate import (
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path,
-    _render_error, parse_msgspec_error
+    _render_error, is_invalid_utf8_decode_error, parse_msgspec_error
 )
 from .parse_model import get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
@@ -974,6 +974,18 @@ def load_json_with_error_detail(data, model_or_decoder):
             raw = NODEFAULT
         else:
             repaired = True
+    except DecodeError as failure:
+        # 0.23.0 reports an invalid utf-8 byte as a plain `DecodeError`; anything
+        # else means there is no value to walk
+        if is_invalid_utf8_decode_error(failure):
+            try:
+                raw = decode_json(_replace_invalid_utf8(data))
+            except DECODE_ERRORS:
+                raw = NODEFAULT
+            else:
+                repaired = True
+        else:
+            raw = NODEFAULT
     except DECODE_ERRORS:
         raw = NODEFAULT
     if raw is NODEFAULT:
@@ -1129,6 +1141,18 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
             raw = NODEFAULT
         else:
             repaired = True
+    except DecodeError as failure:
+        # 0.23.0 reports an invalid utf-8 byte as a plain `DecodeError`; anything
+        # else means there is no value to walk
+        if is_invalid_utf8_decode_error(failure):
+            try:
+                raw = decode_msgpack(fixup_msgpack_unicode_slow(data, utf8_error='replace'))
+            except DECODE_ERRORS:
+                raw = NODEFAULT
+            else:
+                repaired = True
+        else:
+            raw = NODEFAULT
     except DECODE_ERRORS:
         raw = NODEFAULT
     if raw is NODEFAULT:

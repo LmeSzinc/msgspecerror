@@ -12,7 +12,7 @@ import pytest
 from typing_extensions import TypedDict
 
 from msgspecerror import convert_with_default, convert_with_error_detail, load_json_with_default, parse_msgspec_error
-from msgspecerror.const import MSGSPEC_0_19_PLUS, MSGSPEC_0_22_PLUS, ErrorType
+from msgspecerror.const import MSGSPEC_0_19_PLUS, MSGSPEC_0_22_PLUS, MSGSPEC_0_23_PLUS, ErrorType
 
 
 class TestTypeMismatchReal:
@@ -489,3 +489,81 @@ class TestRawShapeFalsePositivesReal:
         assert err.loc == ('v',)
         assert err.ctx.expected == 'int'
         assert err.ctx.may_raw_rejection is False
+
+
+class TestUnhashableValueReal:
+    """UNHASHABLE_VALUE — a set item or a converted dict key can't be hashed.
+
+    msgspec 0.23.0 replaced the bare `TypeError` of `PySet_Add` with a
+    `ValidationError` that points at the offending value.
+    """
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_json_set_item_is_a_list(self):
+        """Expected a hashable value, got `list` - at `$[0]`"""
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.json.decode(b'[[1], [2]]', type=set)
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == (0,)
+        assert err.ctx.got == 'list'
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_json_set_item_is_an_object(self):
+        """Expected a hashable value, got `dict` - at `$[0]`"""
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.json.decode(b'[{"x": 1}]', type=set)
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == (0,)
+        assert err.ctx.got == 'dict'
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_json_set_field_is_nested(self):
+        """Expected a hashable value, got `list` - at `$.s[0]`"""
+
+        class Model(msgspec.Struct):
+            s: set
+
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.json.decode(b'{"s": [[1]]}', type=Model)
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == ('s', 0)
+        assert err.ctx.got == 'list'
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_msgpack_set_item_is_an_object(self):
+        """Expected a hashable value, got `dict` - at `$[0]`"""
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.msgpack.decode(b'\x91\x81\xa1x\x01', type=set)
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == (0,)
+        assert err.ctx.got == 'dict'
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_convert_set_item_is_a_list(self):
+        """The decoder is not the only source, `convert` reports it too."""
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.convert([[1]], type=set)
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == (0,)
+        assert err.ctx.got == 'list'
+
+    @pytest.mark.skipif(not MSGSPEC_0_23_PLUS, reason='msgspec before 0.23.0 leaks a TypeError')
+    def test_convert_dict_key_is_a_list(self):
+        """Expected a hashable value, got `list` - at `key` in `$`"""
+        with pytest.raises(msgspec.ValidationError) as exc_info:
+            msgspec.convert({(1, 2): 3}, type=Dict[list, int])
+        err = parse_msgspec_error(exc_info.value)
+        assert err.type == ErrorType.UNHASHABLE_VALUE
+        assert err.loc == ('...key',)
+        assert err.ctx.got == 'list'
+
+    @pytest.mark.skipif(MSGSPEC_0_23_PLUS, reason='0.23.0 reports a ValidationError')
+    def test_before_0_23_a_bare_type_error_leaks(self):
+        """The 0.22 shape of the same payload, which no ErrorType can describe."""
+        with pytest.raises(TypeError):
+            msgspec.json.decode(b'[[1], [2]]', type=set)
