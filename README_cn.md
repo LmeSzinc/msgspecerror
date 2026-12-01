@@ -69,12 +69,17 @@ print(error)
 #                 error_value_resolved=True)
 ```
 
-两个标记说明实际做到了哪一步：`loc_resolved` 表示 `loc` 是否指到了具体条目，`error_value_resolved` 表示是否取回了出错的值。解析不了时 `loc` 原样保留（可能仍带 `...` / `...key` 占位符）、`error_value` 为 `msgspec.UNSET`。这个蕴含只有一个方向：`loc_resolved=True` 表示遍历走到了路径末尾，每一段都是可以直接寻址的名字或下标，而 `False` 只表示位置没有被确认。这个标记报告的是遍历自己确认了什么，而不是 msgspec 指的是哪个条目：字段名里带路径元字符（`item.name`、`[...]`、`...`、空名字）时，msgspec 会把名字原样写进消息，文本因此无法确定地切分。这类路径要么中途走不下去、报告 `False`，要么落到切分后恰好同名的一个字段上。
+两个标记给出答案，调用者只读它们：`loc_resolved` 表示 `loc` 是输入里真实出错的那条路径，`error_value_resolved` 表示 `error_value` 是出错的值。
+
+- `loc_resolved=True`：输入确实在 `loc` 这一处出错，每一段都能直接寻址，这条路径可以信任。
+- `loc_resolved=False`：`loc` 只是从 msgspec 的报错信息里解析出来的路径，输入里没有任何东西确认过它。
+
+`loc_resolved` 的全部含义就是如此，它与文本没有必然联系：`True` 的 `loc` 里仍然可以有 `...` 或 `...key`，只要出错的那个键确实就叫这个名字；`False` 也不意味着里面有它们，解析本身也可能失败。
+
+所以不要扫描 `loc` 里的 `...` / `...key`，也不要判断 `error_value is UNSET`：请读 `loc_resolved` 和 `error_value_resolved`。
 
 `*_with_error_detail` 系列一共有 `convert_with_error_detail`, `load_json_with_error_detail`, `load_msgpack_with_error_detail` 三个函数。
 
-> 注意：如需判断 `loc` 是否仍带占位符，请使用 `loc_resolved` 属性，不要手动判断 `'...' in error.loc or '...key' in error.loc`，否则你将无法区分 key 是占位符还是真的叫 `...`。
->
 > 注意：不建议在性能敏感的后端使用 `*_with_error_detail` 系列和 `*_with_default` 系列，因为他们需要将占位符解析为真实 loc，如果有人恶意构造包含大量 key-value 和大量错误的输入可能会卡死你的后端。建议使用 `*_with_error` 系列，它只有固定的字符串解析开销。
 
 **典型使用场景三：在校验错误时回退为默认值**
@@ -212,28 +217,24 @@ def load_json_with_error_detail(
 class ErrorInfoDetail(ErrorInfo):
     # 出错的值，没有值时为 msgspec.UNSET
     error_value: Any = UNSET
-    # loc 是否指到了具体条目
+    # loc 是否是输入里出错的那条路径
     loc_resolved: bool = False
-    # 是否取回了出错的值（权威标记）
+    # error_value 是否是出错的值（权威标记）
     error_value_resolved: bool = False
 ```
 
-两个标记描述实际做到了哪一步。四种组合里只有三种会出现（按 `loc_resolved / error_value_resolved` 的顺序）：
+两个标记各自回答一个问题：`loc` 是不是真实的错误路径，`error_value` 是不是出错的值。值只会从确认过的路径上取，所以 `error_value_resolved=True` 必然意味着 `loc_resolved=True`；反向不成立，条目可以确认是出错的位置却没有值可交。
 
-- `True / True`：定位到具体条目，并取回了值
-- `True / False`：路径是具体的，但没值。例如字段缺失、集合不可下标、负载解不开而原路径本来就具体
-- `False / False`：占位符没解析掉，或数据拿不到
-- `False / True`：不会出现（拿到值必然走完了整条路径）
-
-判断有没有拿到值请读 `error_value_resolved`，不要用 `error_value is UNSET` 反推：数据本身就可以是 `UNSET`。`loc_resolved` 看的是「路径有没有走通」，不是「文本里还有没有 `...`」：字典里真实的键就叫 `...` 时，它是 `True`。
+判断有没有拿到值请读 `error_value_resolved`，不要拿 `error_value` 和 `UNSET` 比较：数据本身就可以是 `UNSET`。
 
 定位边界：
 
-- 二次解码失败（截断、malformed、尾部多余字节）时，`loc` 原样返回、`error_value is UNSET`，不抛异常
-- 非法 utf-8 会先改写成 U+FFFD 再解码以便定位；如果定位到的值本身被改写过，就不交付它（`True / False`）
+- 二次解码失败（截断、malformed、尾部多余字节）时，`loc` 原样返回、两个标记都为 `False`：负载无法再读一次来核对路径
+- 非法 utf-8 会先改写成 U+FFFD 再解码以便定位；如果定位到的值本身被改写过，位置仍然确认，但不交付这个值
 - 根错误（`loc == ()`）时 `error_value` 是整个文档
 - `...key` 错误时 `error_value` 是那个键本身
-- `Set[int]` 的报错路径是下标，但集合不可下标，所以是 `True / False`
+- `Set[int]` 的报错路径是下标，但集合不可下标，位置无法确认
+- 路径文本有两种读法时（模型既有字段 `inner`，又有别名字段 `inner.name`，且数据里两个键都在），文本里没有任何信息说明 msgspec 写的是哪一个，位置无法确认，`loc` 是切分出来的那条路径
 - 只定位，不修复：payload、`data` 和传入的错误都不会被修改
 
 `...key` 的例子（json 的 key 恒为 str，`Dict[int, int]` 要把它强转成 int）：
@@ -312,7 +313,7 @@ def load_json_with_default(
 ) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
 
-收集到的错误是 `ErrorInfoDetail`（与 3.2 同一类型）：修复会删除或替换掉出错的值，所以只报告位置、不附带值（`error_value` 为 `UNSET`、`error_value_resolved` 为 `False`）。判断位置是否可信请读 `loc_resolved`，不要去 `loc` 里找占位符：`True` 表示每一段都是具体名字或下标，可以直接寻址；`False` 不做任何保证。
+收集到的错误是 `ErrorInfoDetail`（与 3.2 同一类型）：修复会删除或替换掉出错的值，所以只报告位置、不附带值（`error_value_resolved` 为 `False`）。`loc_resolved` 表示 `loc` 是不是这条错误在输入里的路径：`True` 表示是，每一段都能直接寻址；`False` 表示它只是消息里拼出来的路径。
 
 `guess_default` 控制模型没有提供默认值时，校验失败的值如何修复：
 
@@ -359,7 +360,7 @@ def load_msgpack_with_error_detail(
 ) -> Tuple[Any, Union[ErrorInfoDetail, NODEFAULT]]: ...
 ```
 
-区别只在负载与二次解码：msgpack 的字符串可以含非法 utf-8 而 typed decode 仍能通过（字节留在 `msgspec.Raw` 字段里），所以二次解码失败时同样会先改写非法字节再解一次，只用于定位；被改写过的值不会交付（`True / False`）。
+区别只在负载与二次解码：msgpack 的字符串可以含非法 utf-8 而 typed decode 仍能通过（字节留在 `msgspec.Raw` 字段里），所以二次解码失败时同样会先改写非法字节再解一次，只用于定位；被改写过的值不会交付，路径本身仍然是确认的。
 
 ### 3.6 load_msgpack_with_default
 

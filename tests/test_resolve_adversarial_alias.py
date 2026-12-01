@@ -291,16 +291,13 @@ class TestTwoNamesOnOneText:
         assert detail.loc_resolved is False
         assert detail.error_value_resolved is False
 
-    @pytest.mark.xfail(strict=True, reason='the walk lands on the shorter name first and gives up')
     def test_a_level_and_a_name_that_spells_it(self):
         """
         The model declares both `a` and `a.b`, and the data holds both keys.
 
-        The error is about the field `a.b`, so the location is `('a.b',)`. The
-        walk reads the first segment `a`, finds it in the data, and only then
-        fails on `b`; it does not go back and ask whether the text spelled a
-        declared name instead. The location it hands back is the split one, and
-        it reports it as resolved, which is a confirmation nothing made.
+        The split segment `a` is an entry of the data and the declared name `a.b`
+        is one as well, so the text is the only witness and it spells both: the
+        location is the one the split made, and no walk confirmed it.
         """
         class RealAndDotted(Struct):
             a: int = field(name='a', default=0)
@@ -308,8 +305,9 @@ class TestTwoNamesOnOneText:
 
         payload = msgspec.json.encode({'a': 5, 'a.b': 'bad'})
         detail = load_json_with_error_detail(payload, RealAndDotted)[1]
-        assert detail.loc == ('a.b',)
-        assert detail.loc_resolved is True
+        assert detail.loc == ('a', 'b')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
 
 
 class TestOrdinaryName:

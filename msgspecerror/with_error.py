@@ -35,7 +35,7 @@ from .parse_path import (
 )
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 from .repair import _resolve_union_member
-from .resolve_loc import read_level
+from .resolve_loc import _LOCATION_CONFLICT, _PATH_AMBIGUOUS, read_level
 
 T = TypeVar('T')
 
@@ -55,11 +55,6 @@ _ARRAY_ORIGINS = frozenset({list, tuple, set, frozenset})
 # either one would make "there is no value" and "the value is that sentinel"
 # impossible to tell apart.
 _NO_VALUE = object()
-
-# The location contradicts the model, so the walk can not confirm it. It is not
-# the NODEFAULT answer of a path that merely stops: that one still holds a
-# location the message accounts for. This one is not a location at all.
-_LOCATION_CONFLICT = object()
 
 
 def _missing_value(tail, keys, error_type=None):
@@ -227,20 +222,19 @@ def _unresolved_detail(error, loc):
             `error_value` unset. An `ErrorInfoDetail` that was handed in keeps its
             own `loc_resolved`, because that flag belongs to the walk that
             produced it and this one could not confirm or deny it. Any other
-            error is concrete when its location holds no placeholder, which is
-            exactly the question "was anything left unresolved" and not a guess
-            from the text.
+            error is answered with False: this call did not walk its location,
+            so the location is only the path the message spelled. Whether that
+            path happens to hold a placeholder says nothing about it.
     """
     rendered = _render_loc(loc)
     if isinstance(error, ErrorInfoDetail):
         # The flag belongs to the walk that produced this detail
         loc_resolved = error.loc_resolved
     else:
-        # Whether anything is left unresolved is exactly whether a marker is
-        # left. That is not a guess from the text, a dict key can be the string
-        # `...` itself, and `_render_loc()` hands the same tuple back only when
-        # it holds no marker at all.
-        loc_resolved = rendered is loc
+        # No walk reached this location. A name spelled with `.` or `[` is cut
+        # into segments that address nothing, and the cut ones look as concrete
+        # as a walked location does, so the text can not answer for this
+        loc_resolved = False
     return ErrorInfoDetail(
         msg=error.msg, type=error.type, loc=rendered, ctx=error.ctx,
         loc_resolved=loc_resolved)
@@ -274,10 +268,11 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
     Returns:
         tuple[list, Any, bool] | NODEFAULT | object: (keys, value, resolved)
             with every placeholder replaced by the real key, the NODEFAULT
-            sentinel when a placeholder can not be resolved, or
-            `_LOCATION_CONFLICT` when the location contradicts the model. The
-            value is `_NO_VALUE` when the path reached an entry that holds no
-            value, and `resolved` says whether the walk reached the end.
+            sentinel when a placeholder can not be resolved, `_LOCATION_CONFLICT`
+            when the location contradicts the model, or `_PATH_AMBIGUOUS` when
+            the path text has two readings and nothing says which one msgspec
+            wrote. The value is `_NO_VALUE` when the path reached an entry that
+            holds no value, and `resolved` says whether the walk reached the end.
     """
     keys = []
     obj = data
@@ -315,6 +310,11 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
             by_attribute = not _is_mapping(obj)
             if not by_attribute or options.get('from_attributes'):
                 reading = read_level(text, part, obj, origin, args, by_attribute=by_attribute)
+        if reading is _PATH_AMBIGUOUS:
+            # Both readings fit the text, so the segment on its own is not what
+            # msgspec wrote. Nothing below can settle which one it was, so the
+            # walk stops here instead of confirming a location it guessed
+            return reading
         if reading is not None:
             # The name is this segment, so it is consumed by this round. What
             # follows it is the levels the text spells below, and a segment the
@@ -504,15 +504,18 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
         ErrorInfoDetail: `loc` with every `...` / `...key` replaced by the real
             key, `msg` / `type` / `ctx` unchanged, `error_value` holding the
             offending value, and the two flags describing what was achieved:
-            `loc_resolved` is True when the walk reached the end of the path, so
-            `loc` points at one concrete entry, `error_value_resolved` is True
-            when a value was collected. `error_value` is `UNSET` when there is
-            none, so read the flag rather than comparing the value: the data
-            itself can hold `UNSET`. A `loc` that still holds a placeholder,
-            that does not match the data, or that stops short of the end is
-            answered with `loc_resolved` False; the one exception is an error
-            that already came out of a walk, whose flag is kept because that
-            walk knows whether its location is concrete and this one could not
+            `loc_resolved` is True when the walk reached the end of the path and
+            the location is therefore the place the error is, not just the path
+            the message spelled. It is not a check for placeholder text: a dict
+            key named `...` is a real key and such a location reports True,
+            while a location with no placeholder in it reports False when no
+            walk confirmed it. `error_value_resolved` is True when a value was
+            collected. `error_value` is `UNSET` when there is none, so read the
+            flag rather than comparing the value: the data itself can hold
+            `UNSET`. A `loc` that does not match the data, or that stops short
+            of the end, is answered with `loc_resolved` False; the one exception
+            is an error that already came out of a walk, whose flag is kept
+            because that walk knows about its location and this one could not
             confirm or deny it.
 
             The flag is what the walk established, not a claim that msgspec
@@ -615,10 +618,12 @@ def _resolve_error_with(error, data, model, options, text=''):
         # The location is already marked, the failure path does not derive it
         # from the message again
         return _unresolved_detail(error, loc)
-    if resolved is _LOCATION_CONFLICT:
-        # The model says the location can not be the one the message describes.
-        # The path is still handed back for a human to read, but no segment of
-        # it is confirmed, and no value there is the offending one.
+    if resolved is _LOCATION_CONFLICT or resolved is _PATH_AMBIGUOUS:
+        # No segment of the location is confirmed. Either the model says the
+        # location can not be the one the message describes, or the path text
+        # has two readings and nothing says which one msgspec wrote. The path is
+        # still handed back for a human to read, and no value there is the
+        # offending one.
         return ErrorInfoDetail(
             msg=error.msg, type=error.type, loc=_render_loc(loc), ctx=error.ctx,
             loc_resolved=False)
@@ -878,9 +883,9 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
         # verdict to hand back
         return NODEFAULT, ErrorInfoDetail(
             msg=MSG_RAW_FROM_MEMORY, type=ErrorType.INPUT_REJECTED, loc=(),
-            # An empty location is the whole document: concrete, but there is
-            # no entry to point at and no offending value to hand back
-            loc_resolved=True)
+            # The verdict is about the call, not about an entry of the data:
+            # there is no location to confirm
+            loc_resolved=False)
     # The model and the options are already resolved, `resolve_error` would
     # resolve them a second time from the same arguments
     return NODEFAULT, _resolve_error_with(error, data, model, options, text)

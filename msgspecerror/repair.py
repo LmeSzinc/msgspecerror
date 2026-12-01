@@ -22,13 +22,7 @@ from .parse_path import _DICT_KEY, _DICT_VALUE, _peel_text, _render_loc
 from .parse_position import get_position_count
 from .parse_type import default_is_accepted, get_default, is_struct_like, origin_args, unwrap_model, unwrap_typehint
 from .repair_unicode import _collect_unicode_replace
-from .resolve_loc import read_level
-
-
-# Returned in place of an error when the location contradicts the model. It is
-# never handed to a caller: the repair gives up and reports INPUT_REJECTED,
-# because no write based on such a location can be trusted.
-_LOCATION_CONFLICT = object()
+from .resolve_loc import _LOCATION_CONFLICT, _PATH_AMBIGUOUS, read_level
 
 
 class _RepairJournal:
@@ -468,6 +462,13 @@ def _repair_once(
         # may replace it
         if not (is_last and named_in_the_body) and _is_mapping(obj):
             reading = read_level(text, part, obj, model_origin, model_args)
+            if reading is _PATH_AMBIGUOUS:
+                # Both readings fit the text, so the level does not say which
+                # entry the message is about. Writing at the one the split made
+                # would be writing where the input may never have pointed: the
+                # round gives up on this error instead, and the caller collects
+                # it with a location no walk confirmed
+                return NODEFAULT, error
             if reading is not None:
                 name, segments = reading
                 loc[i:] = [name, *segments, *tail]

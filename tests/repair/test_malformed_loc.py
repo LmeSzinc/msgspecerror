@@ -451,7 +451,9 @@ class TestUnusableLocation:
         detail = resolve_error(error, {'a': 'bad'}, Repairable)
 
         assert detail.loc == ()
-        assert detail.loc_resolved is True
+        # The location was dropped before any walk: an empty tuple is the
+        # entry's "no path" answer, not a confirmed place in the data
+        assert detail.loc_resolved is False
         for part in detail.loc:
             assert type(part) is int or type(part) is str
         msgspec.json.encode(detail)

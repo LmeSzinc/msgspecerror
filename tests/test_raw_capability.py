@@ -146,7 +146,8 @@ class TestConvertRawRequired:
         assert detail.type is ErrorType.INPUT_REJECTED
         assert detail.loc == ()
         assert detail.error_value is UNSET
-        assert detail.loc_resolved is True
+        # The verdict is about the call, not about a location of the data
+        assert detail.loc_resolved is False
         assert detail.error_value_resolved is False
 
     def test_with_default_fills_the_raw_field(self):
@@ -213,7 +214,7 @@ class TestRootRaw:
         assert detail.type is ErrorType.INPUT_REJECTED
         assert detail.loc == ()
         assert detail.error_value is UNSET
-        assert detail.loc_resolved is True
+        assert detail.loc_resolved is False
         assert detail.error_value_resolved is False
 
     def test_with_default_encodes_the_document(self):
@@ -769,7 +770,8 @@ class TestJsonOrdinaryInvalidUtf8:
 
         detail_obj, detail = load_json_with_error_detail(payload, self.MODEL)
         assert detail.loc == ()
-        assert detail.loc_resolved is True
+        # The payload holds no location for this error and none was walked
+        assert detail.loc_resolved is False
         assert detail.error_value_resolved is False
 
         default_obj, errors = load_json_with_default(payload, self.MODEL)

@@ -473,10 +473,12 @@ class TestResolveNoPlaceholder:
         assert detail.error_value == 2
 
     def test_set_not_indexable(self):
-        """The loc is exact, but a set can not be indexed to fetch the value."""
+        """The walk stops at a set: the path stays, the location is not confirmed."""
         detail = resolve(Set[int], {1, 'x'})
         assert len(detail.loc) == 1
-        assert detail.loc_resolved is True
+        # msgspec reports a position of the array it decoded the set from, and a
+        # set can not be indexed to reach that item, so nothing here is verified
+        assert detail.loc_resolved is False
         assert detail.error_value is UNSET
         assert detail.error_value_resolved is False
 
@@ -626,9 +628,10 @@ class TestMarkOnce:
         detail = resolve_error(error, {}, Dict[str, int])
 
         # The name is a name: the walk keeps it, and the entry it could not
-        # collect carries no value
+        # collect carries no value. A dict declares no field, so the walk has no
+        # level to confirm the name against: the location stays unconfirmed
         assert detail.loc == ('...',)
-        assert detail.loc_resolved is True
+        assert detail.loc_resolved is False
         assert detail.error_value is UNSET
 
 
@@ -701,10 +704,13 @@ class TestResolveTaggedUnion:
         assert detail.error_value == 'bad'
 
     def test_unknown_tag_reports_the_tag_field(self):
+        """The tag field is named, but no union member declares it."""
         detail = resolve(Union[TaggedA, TaggedB], {'type': 'zzz', 'x': {'k': 'bad'}})
         assert detail.loc == ('type',)
         assert detail.error_value is UNSET
-        assert detail.loc_resolved is True
+        # The walk can not follow a member the tag does not name, so it never
+        # reaches the location msgspec reported
+        assert detail.loc_resolved is False
 
     def test_distinct_field_names(self):
         detail = resolve(Union[TaggedA, TaggedOther], {'type': 'other', 'y': {'k': 'bad'}})

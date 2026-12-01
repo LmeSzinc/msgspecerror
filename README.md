@@ -69,12 +69,17 @@ print(error)
 #                 error_value_resolved=True)
 ```
 
-Two flags describe how far it actually got: `loc_resolved` says whether `loc` points at one concrete entry, `error_value_resolved` says whether the offending value was collected. When it cannot be resolved, `loc` is returned as it is (it may still hold the `...` / `...key` placeholder) and `error_value` is `msgspec.UNSET`. The implication only runs one way: `loc_resolved=True` means the walk reached the end of the path and every segment is a name or an index you can address, while `False` only means the location was not established. The flag reports what the walk established, not what msgspec meant: a field name holding a path metachar (`item.name`, `[...]`, `...`, an empty name) is written verbatim into the message, so the text cannot be split with certainty. Such a path either stops short, which reports `False`, or lands on a field the split happens to name.
+Two flags carry the answer, and they are the only thing to read: `loc_resolved` says `loc` is the real error path in the input, `error_value_resolved` says `error_value` is the offending value.
+
+- `loc_resolved=True`: the input really fails at `loc`, every segment addresses it, so the path is trusted.
+- `loc_resolved=False`: `loc` is only the path parsed out of the msgspec message, nothing in the input confirmed it.
+
+That is all the flag means, and it has no necessary relation to the text: a `True` location may still hold `...` or `...key`, when the failing key really is named that, and `False` does not imply either of them is there, since the parsing itself may have failed.
+
+So do not scan `loc` for `...` / `...key`, and do not test `error_value is UNSET`: read `loc_resolved` and `error_value_resolved`.
 
 The `*_with_error_detail` family has three functions: `convert_with_error_detail`, `load_json_with_error_detail`, `load_msgpack_with_error_detail`.
 
-> Note: to test whether `loc` still holds a placeholder, read `loc_resolved`, do not evaluate `'...' in error.loc or '...key' in error.loc` by hand, or you will not be able to tell a placeholder from a key that really is named `...`.
->
 > Note: the `*_with_error_detail` and `*_with_default` families are not recommended on a performance-sensitive backend, because resolving a placeholder to the real loc means someone can craft an input with a large number of key-value pairs and a large number of errors to stall your backend. Prefer the `*_with_error` family, which only pays a fixed string-parsing cost.
 
 **Typical use case 3: fall back to defaults on validation error**
@@ -212,28 +217,24 @@ How the `load_*` form works:
 class ErrorInfoDetail(ErrorInfo):
     # The offending value, msgspec.UNSET when there is none
     error_value: Any = UNSET
-    # Whether loc points at one concrete entry
+    # Whether loc is the path in the input where the error is
     loc_resolved: bool = False
-    # Whether the offending value was collected (the authoritative flag)
+    # Whether error_value is the offending value (the authoritative flag)
     error_value_resolved: bool = False
 ```
 
-The two flags describe how far it actually got. Only three of the four combinations occur (in the order `loc_resolved / error_value_resolved`):
+The two flags answer two questions: is `loc` the real error path, and is `error_value` the offending value. A value is only ever collected from a path that was confirmed, so `error_value_resolved=True` implies `loc_resolved=True`; the reverse does not hold, an entry can be confirmed as the place the error is with no value to hand back.
 
-- `True / True`: located a concrete entry, and collected the value
-- `True / False`: the path is concrete, but there is no value. For example a missing field, a set that cannot be indexed, or a payload that cannot be decoded while the original path was concrete anyway
-- `False / False`: the placeholder was not resolved, or the data is not available
-- `False / True`: never occurs (collecting a value means the whole path was walked)
-
-Read `error_value_resolved` to decide whether a value was collected, do not infer it from `error_value is UNSET`: the data itself may be `UNSET`. `loc_resolved` is about whether the path was walked, not whether the text still holds `...`: when a real dict key is named `...`, it is `True`.
+Read `error_value_resolved` to tell whether a value was collected; do not compare `error_value` to `UNSET`, the data itself may be `UNSET`.
 
 Locating boundaries:
 
-- when the second decode fails (truncated, malformed, trailing bytes), `loc` is returned as it is and `error_value is UNSET`, nothing is raised
-- invalid utf-8 is rewritten to U+FFFD and decoded again so the location can be found; if the located value itself was rewritten, it is not delivered (`True / False`)
+- when the second decode fails (truncated, malformed, trailing bytes), `loc` is returned as it is and both flags are `False`: the payload can not be read again to check the path against
+- invalid utf-8 is rewritten to U+FFFD and decoded again so the location can be found; if the located value itself was rewritten, the path is confirmed but the value is not delivered
 - a root error (`loc == ()`) delivers the whole document as `error_value`
 - a `...key` error delivers the key itself as `error_value`
-- the reported path of `Set[int]` is an index, but a set cannot be indexed, so it is `True / False`
+- the reported path of `Set[int]` is an index, but a set cannot be indexed, so the location is not confirmed
+- when the path text has two readings (a field named `inner.name` while `inner` is a field of its own, and the data holds both), nothing in the text says which one msgspec wrote, so the location is not confirmed and `loc` is the path the split made
 - it only locates, it repairs nothing: the payload, the `data` and the passed error are never modified
 
 A `...key` example (a json key is always a str, `Dict[int, int]` has to coerce it to int):
@@ -312,7 +313,7 @@ def load_json_with_default(
 ) -> Tuple[Any, List[ErrorInfoDetail]]: ...
 ```
 
-Each collected error is an `ErrorInfoDetail`, the type section 3.2 describes: a repair deletes or replaces the failing value, so only the location is reported, never the value (`error_value` is `UNSET`, `error_value_resolved` is `False`). Read `loc_resolved` instead of scanning `loc` for a placeholder: `True` means every segment is a concrete name or index and can be addressed directly, `False` promises nothing.
+Each collected error is an `ErrorInfoDetail`, the type section 3.2 describes: a repair deletes or replaces the failing value, so only the location is reported, never the value (`error_value_resolved` is `False`). `loc_resolved` says whether `loc` is the path in the input where this error is: `True` means it is, so every segment can be addressed directly; `False` means it is only the path the message spelled.
 
 `guess_default` controls how a value that fails validation is repaired when the model provides no default:
 
@@ -359,7 +360,7 @@ def load_msgpack_with_error_detail(
 ) -> Tuple[Any, Union[ErrorInfoDetail, NODEFAULT]]: ...
 ```
 
-The only difference is the payload and the second decode: a msgpack string can hold invalid utf-8 while the typed decode still succeeds (the bytes stay in a `msgspec.Raw` field), so when the second decode fails the invalid bytes are rewritten and decoded once more, for locating only; a value that was rewritten is not delivered (`True / False`).
+The only difference is the payload and the second decode: a msgpack string can hold invalid utf-8 while the typed decode still succeeds (the bytes stay in a `msgspec.Raw` field), so when the second decode fails the invalid bytes are rewritten and decoded once more, for locating only; a value that was rewritten is not delivered, and the path is confirmed.
 
 ### 3.6 load_msgpack_with_default
 

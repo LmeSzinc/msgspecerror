@@ -120,10 +120,18 @@ class ErrorInfoDetail(ErrorInfo):
             value to report. For a `...key` error this is the key itself. A
             value that happens to be `msgspec.UNSET` is delivered as it is: read
             `error_value_resolved` to tell it from "no value"
-        loc_resolved (bool): True when `loc` points at one concrete entry, i.e.
-            the placeholders were resolved or there was none to resolve. It is
-            not a check for the placeholder text: a dict key that is literally
-            the string `...` is a real key, and such a location is resolved
+        loc_resolved (bool): True when `loc` is where the error is, as far as the
+            walk that produced it can tell: it reached the end of the path and
+            every segment named an entry the level holds. False says the location
+            is only the one the message spelled and no walk confirmed it, which
+            happens when the walk stops short, when the path text has two
+            readings and nothing says which one msgspec wrote, when the location
+            was never walked (a payload that can not be decoded again, a verdict
+            about the call rather than an entry), or when the location was
+            dropped before a walk. It is not a check for the placeholder text: a
+            dict key that is literally the string `...` is a real key, and such a
+            location is resolved, while a location with no placeholder in it can
+            still be unconfirmed
         error_value_resolved (bool): True when a value was collected. This is the
             authoritative flag: it stays True when the collected value is
             `msgspec.UNSET` itself or `NODEFAULT` (the latter is delivered as

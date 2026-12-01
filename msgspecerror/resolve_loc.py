@@ -26,15 +26,33 @@ hands back the one reading the data confirms.
 
 `read_level()` is one level of a walk. It answers a level the data holds no entry
 for with the name the text spells, and leaves every other level as the split made
-it. It judges no value: a value that fails validation says the model could not
-read it, not that the input meant the other name, so a level two readings fit is
-not guessed at.
+it. A level where the split segment is an entry and a declared name the text
+spells is one as well is answered with `_PATH_AMBIGUOUS`: two candidates stand,
+and nothing in the text says which one msgspec wrote. It judges no value: a value
+that fails validation says the model could not read it, not that the input meant
+the other name, so no value ever decides which candidate is the right one.
+
+The two sentinels a caller compares against live here, so that the module that
+answers a level and the walks that read the answer share one object each.
 """
 from typing import Union
 
 from .parse_model import get_field_names
 from .parse_path import _path_split
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
+
+
+# The two answers that are not a location. A caller that gets one of them hands
+# back the path the split made, with nothing confirmed, and writes nothing.
+
+# The location contradicts the model: no write based on such a location can be
+# trusted. It is not the NODEFAULT answer of a path that merely stops, which
+# still holds a location the message accounts for.
+_LOCATION_CONFLICT = object()
+
+# A level holds the split segment and, at once, a declared name the text spells:
+# two candidates stand, and nothing in the text says which one msgspec wrote.
+_PATH_AMBIGUOUS = object()
 
 
 def iter_sub_loc(text, names):
@@ -154,11 +172,10 @@ def read_level(text, part, obj, model_origin, model_args, by_attribute=False):
     The levels below are answered as segments, already split, so a caller holds
     no path text at all: it appends what this returns and walks on.
 
-    A segment the level holds an entry for is what the split made of it, even
-    when the text spells a declared name past that segment: both readings fit the
-    text, and nothing in it says which one msgspec wrote. A level the data holds
-    no entry for is where a cut name shows, and one name is the whole answer
-    there.
+    A level the data holds no entry for is where a cut name shows, and the name
+    the text spells is the whole answer there. A level that holds the split
+    segment and, at once, a declared name the text spells is `_PATH_AMBIGUOUS`:
+    both readings fit the text, and nothing in it says which one msgspec wrote.
 
     No value is judged here. A value that fails validation only says the model
     could not read it, not that the input meant the other name, and a repair that
@@ -176,19 +193,27 @@ def read_level(text, part, obj, model_origin, model_args, by_attribute=False):
             a source object, whose fields are read by attribute name
 
     Returns:
-        tuple[str, tuple] | None: The name the text spells and the segments of
-            the levels below it, or None when the level is walked as the split
+        tuple[str, tuple] | object | None: The name the text spells and the
+            segments of the levels below it, `_PATH_AMBIGUOUS` when the level
+            holds both candidates, or None when the level is walked as the split
             made it
     """
     if type(part) is not str or not text:
-        return None
-    if by_attribute:
-        if hasattr(obj, part):
-            return None
-    elif part in obj:
         return None
     reading = read_alias_name(text, model_origin, model_args, obj, by_attribute)
     if reading is None:
         return None
     name, below = reading
+    if name == part:
+        # The split already read this name whole, so the text spells one name
+        # and the segment is it: there is nothing to splice and nothing to
+        # choose between
+        return None
+    # The split segment is an entry of the level and a declared name the text
+    # spells is one as well: two candidates stand for the name msgspec wrote
+    if by_attribute:
+        if hasattr(obj, part):
+            return _PATH_AMBIGUOUS
+    elif part in obj:
+        return _PATH_AMBIGUOUS
     return name, tuple(_path_split(below))

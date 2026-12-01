@@ -1,13 +1,14 @@
-"""A repair that writes the same place twice stops the loop instead of spinning.
+"""A repair stops instead of spinning on a location it can not trust.
 
-A repair writes a value that passed validation, and the location names the
-caller's data, not the data as the earlier rounds left it. Either property alone
-makes a repeat conclusive: the same error at the same location one round later
-can not be about the value, so the path named a healthy entry and the write can
-never reach the real error. The loop stops there and says why.
+Two rules end the loop. A round that writes a value passing validation, at a
+location an earlier round already wrote and that still fails, can not be about
+that value: the path named a healthy entry and the write can never reach the real
+error. And a level where the split segment and a declared name the path text
+spells are both entries of the data says nothing about which one msgspec wrote,
+so nothing is written there at all and the location is reported unconfirmed.
 
 The removal repairs are untouched: every removal reports a different input
-position, so the rule has nothing to fire on and the global cap still ends a
+position, so neither rule has anything to fire on and the global cap still ends a
 long deletion.
 """
 from typing import Dict, List
@@ -28,9 +29,10 @@ class Inner(Struct):
 class Spin(Struct):
     """`v` is read from the key `inner.name`, which is also a path into `inner`.
 
-    An error at `$.inner.name` can be walked either way. The walk takes it as a
-    path and writes the default into `inner.name`, while the value `v` reads is
-    still `"bad"`: the same error at the same location comes back every round.
+    An error at `$.inner.name` can be walked either way: the split makes a path
+    into `inner`, while the name `v` reads is one key of the payload. Nothing in
+    the text says which one msgspec wrote, so the walk writes nowhere and
+    reports the location as one no walk confirmed.
     """
 
     inner: Inner = field(default_factory=Inner)
@@ -57,57 +59,46 @@ SPIN_JSON = b'{"inner": {"name": 5}, "inner.name": "bad"}'
 
 
 class TestTheLoopStops:
-    """One write, one repeat, one verdict."""
+    """One round, no write, one row that claims no location."""
 
-    def test_load_json_stops_after_the_repeated_round(self):
+    def test_load_json_stops_before_the_write(self):
         result, errors = load_json_with_default(SPIN_JSON, Spin)
 
         assert result == Spin()
-        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH, ErrorType.INPUT_REJECTED]
+        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH]
+        assert errors[0].loc == ('inner', 'name')
+        assert errors[0].loc_resolved is False
+        assert errors[0].error_value_resolved is False
 
-    def test_load_msgpack_stops_after_the_repeated_round(self):
+    def test_load_msgpack_stops_before_the_write(self):
         result, errors = load_msgpack_with_default(msgpack_encode(SPIN_DATA), Spin)
 
         assert result == Spin()
-        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH, ErrorType.INPUT_REJECTED]
+        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH]
+        assert errors[0].loc_resolved is False
 
-    def test_convert_stops_after_the_repeated_round(self):
+    def test_convert_stops_before_the_write(self):
         data = {'inner': {'name': 5}, 'inner.name': 'bad'}
 
         result, errors = convert_with_default(data, Spin)
 
         assert result == Spin()
-        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH, ErrorType.INPUT_REJECTED]
-        # The write the first round made is put back, the caller sees its object
+        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH]
+        # Nothing was written, the caller sees its own object untouched
         assert data == SPIN_DATA
 
     def test_guessing_the_default_does_not_change_the_rounds(self):
         result, errors = load_json_with_default(SPIN_JSON, Spin, guess_default=True)
 
         assert result == Spin()
-        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH, ErrorType.INPUT_REJECTED]
+        assert [e.type for e in errors] == [ErrorType.TYPE_MISMATCH]
 
-    def test_the_verdict_names_a_repeated_location(self):
+    def test_no_stall_verdict_is_reported(self):
+        """A round that never wrote can not stall on its own write."""
         errors = load_json_with_default(SPIN_JSON, Spin)[1]
 
-        verdict = errors[-1]
-        assert verdict.msg == MSG_REPAIR_STALLED
-        assert verdict.type is ErrorType.INPUT_REJECTED
-        # Nothing points at a value: the walk wrote a healthy one and it stayed
-        assert verdict.loc == ()
-
-    def test_the_location_is_reported_once(self):
-        """The second round says nothing the first one did not, so it adds no row."""
-        errors = load_json_with_default(SPIN_JSON, Spin)[1]
-
-        located = [e for e in errors if e.type is not ErrorType.INPUT_REJECTED]
-        assert [e.loc for e in located] == [('inner', 'name')]
-
-    def test_the_loop_writes_once(self):
-        """The write is not repeated up to ``MAXIMUM_REPAIR`` times."""
-        errors = load_json_with_default(SPIN_JSON, Spin)[1]
-
-        assert len(errors) == 2
+        assert MSG_REPAIR_STALLED not in [e.msg for e in errors]
+        assert len(errors) == 1
 
 
 # --- Removals keep running ---
