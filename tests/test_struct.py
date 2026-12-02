@@ -546,11 +546,10 @@ class ArrayLikeFilled(Struct, array_like=True):
     with_factory: List[int] = field(default_factory=list)
 
 
-# A parametrized `typing` alias has no stable identity: `typing` caches the
-# aliases it builds in a bounded LRU cache, so once a suite has built enough of
-# them the next `List[int]` is a different object from the one the class was
-# annotated with. The annotation is built at import, so the expected typehint is
-# taken there too instead of inside a test body.
+# A parametrized `typing` alias has no stable identity: `typing` may hand back
+# a new alias object for the same subscription, which Python 3.14 and later do,
+# so the alias a class was annotated with is not the alias a test builds. The
+# typehints are compared by value, which compares the origin and the parameters.
 ARRAYLIKE_WITH_FACTORY = List[int]
 
 
@@ -631,14 +630,14 @@ class TestGetArraylikeFieldTypehint:
 
     @pytest.mark.parametrize('index, expected', [(0, str), (1, int), (2, ARRAYLIKE_WITH_FACTORY)])
     def test_the_field_at_a_position(self, index, expected):
-        assert get_arraylike_field_typehint(ArrayLikeFilled, index) is expected
+        assert get_arraylike_field_typehint(ArrayLikeFilled, index) == expected
 
     def test_a_position_out_of_range(self):
         with pytest.raises(AttributeError, match="has no field at index 9"):
             get_arraylike_field_typehint(ArrayLikeFilled, 9)
 
     def test_a_negative_index_is_python_indexing(self):
-        assert get_arraylike_field_typehint(ArrayLikeFilled, -1) is ARRAYLIKE_WITH_FACTORY
+        assert get_arraylike_field_typehint(ArrayLikeFilled, -1) == ARRAYLIKE_WITH_FACTORY
 
     def test_a_generic_alias(self):
         """The alias resolves its TypeVar like the named lookup does."""
@@ -690,7 +689,7 @@ class TestTaggedArrayLikePosition:
     def test_an_untagged_struct_keeps_python_indexing(self):
         """The offset belongs to the tag, not to every array position."""
         assert get_arraylike_field_typehint(ArrayLikeFilled, 0) is str
-        assert get_arraylike_field_typehint(ArrayLikeFilled, -1) is ARRAYLIKE_WITH_FACTORY
+        assert get_arraylike_field_typehint(ArrayLikeFilled, -1) == ARRAYLIKE_WITH_FACTORY
 
 
 # =================================================================
