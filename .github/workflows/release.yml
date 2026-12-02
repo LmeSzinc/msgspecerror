@@ -109,7 +109,7 @@ jobs:
             echo "::error::expected exactly one wheel, found ${#wheels[@]}"
             exit 1
           fi
-          # msgspecerror-0.22.0.1-py3-none-any.whl -> 0.22.0.1
+          # msgspecerror-0.23.0.0-py3-none-any.whl -> 0.23.0.0
           # DIST_NAME is the [project] name of pyproject.toml. Stripping it is
           # what keeps this correct if the name ever gains a hyphen: cut -d- -f2
           # answers "bar" for foo-bar-1.2.3-py3-none-any.whl.

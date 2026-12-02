@@ -116,9 +116,9 @@ The `*_with_default` family has three functions: `convert_with_default`, `load_j
 pip install msgspecerror
 ```
 
-msgspecerror versions are tightly coupled to msgspec versions. If your project uses `msgspec>=0.22.0`, you should install `msgspecerror>=0.22.0`, which typically installs `msgspecerror==0.22.0.1`.
+msgspecerror versions are tightly coupled to msgspec versions. If your project uses `msgspec>=0.23.0`, you should install `msgspecerror>=0.23.0`, which typically installs `msgspecerror==0.23.0.0`.
 
-`msgspecerror==0.22.0.1` supports parsing errors from `msgspec>=0.18.6,<=0.22.0`.
+`msgspecerror==0.23.0.0` supports parsing errors from `msgspec>=0.18.6,<=0.23.0`.
 
 ## 2. How It Works
 
