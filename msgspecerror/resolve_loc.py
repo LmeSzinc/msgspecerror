@@ -41,7 +41,6 @@ from .parse_model import get_field_names
 from .parse_path import _path_split
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 
-
 # The two answers that are not a location. A caller that gets one of them hands
 # back the path the split made, with nothing confirmed, and writes nothing.
 

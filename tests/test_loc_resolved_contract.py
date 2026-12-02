@@ -14,7 +14,8 @@ import pytest
 from msgspec import Struct, field
 
 from msgspecerror import (
-    ErrorInfoDetail, convert_with_default, convert_with_error_detail, load_json_with_default, load_json_with_error_detail,
+    ErrorInfoDetail, convert_with_default, convert_with_error_detail, load_json_with_default,
+    load_json_with_error_detail
 )
 from msgspecerror.parse_error import _has_placeholder
 

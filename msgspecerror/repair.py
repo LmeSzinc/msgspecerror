@@ -16,9 +16,7 @@ from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked,
     _parse_msgspec_error_with_path, is_invalid_utf8_decode_error, parse_msgspec_error
 )
-from .parse_model import (
-    get_encode_name, get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
-)
+from .parse_model import get_encode_name, get_field_default, get_field_name, get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_fast, fixup_msgpack_unicode_slow
 from .parse_path import _DICT_KEY, _DICT_VALUE, _peel_text, _render_loc
 from .parse_position import get_position_count

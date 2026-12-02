@@ -22,9 +22,7 @@ import pytest
 from msgspec import NODEFAULT, Struct, field
 from msgspec.msgpack import encode as msgpack_encode
 
-from msgspecerror import (
-    convert_with_default, load_json_with_default, load_msgpack_with_default
-)
+from msgspecerror import convert_with_default, load_json_with_default, load_msgpack_with_default
 
 # Names that each address one field of a struct. A dot is a path separator,
 # `[...]` is a dict value placeholder and `[0]` is a position, so most of them are

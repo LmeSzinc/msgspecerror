@@ -25,14 +25,12 @@ from .locate import (
 )
 from .parse_decoder import _type_error, get_decoder_model
 from .parse_error import (
-    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path,
-    _render_error, is_invalid_utf8_decode_error, parse_msgspec_error
+    _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path, _render_error,
+    is_invalid_utf8_decode_error, parse_msgspec_error
 )
 from .parse_model import get_field_typehint, has_field, is_arraylike
 from .parse_msgpack import fixup_msgpack_unicode_slow
-from .parse_path import (
-    _DICT_KEY, _DICT_VALUE, _parse_error_path, _peel_text, _render_loc
-)
+from .parse_path import _DICT_KEY, _DICT_VALUE, _parse_error_path, _peel_text, _render_loc
 from .parse_type import is_struct_like, origin_args, unwrap_typehint
 from .repair import _resolve_union_member
 from .resolve_loc import _LOCATION_CONFLICT, _PATH_AMBIGUOUS, read_level
