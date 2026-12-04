@@ -35,7 +35,7 @@ import io
 import mmap
 import pathlib
 import uuid
-from typing import Any, Literal
+from typing import Any, ClassVar, Dict, FrozenSet, List, Literal, Optional, Set, Tuple, Union
 
 import msgspec
 import pytest
@@ -304,9 +304,12 @@ WITH_DEFAULT = 'with_default'
 
 
 # --- Caller mistakes, which stay raised ---
-
+#
+# `ClassVar[int]` is a typehint msgspec refuses on every version, and it is
+# subscriptable on Python 3.8, unlike a builtin alias (`list[int, str]`). The
+# row pins "a typehint msgspec does not support", not that one spelling.
 BAD_MODELS = [
-    ('unsupported-typehint', list[int, str]),
+    ('unsupported-typehint', ClassVar[int]),
     ('not-a-type', 12345),
     ('name-instead-of-type', 'int'),
     ('instance-instead-of-type', object()),
@@ -496,7 +499,7 @@ class TestLoadJsonWithError:
 
     def test_a_bad_model_wins_over_bad_data(self):
         with pytest.raises(TypeError, match='is not supported'):
-            self.ENTRY.fn(42, list[int, str])
+            self.ENTRY.fn(42, ClassVar[int])
 
     def test_a_decoder_of_the_other_format_raises(self):
         with pytest.raises(TypeError, match=r'load_json_with_error\(\).*json'):
@@ -1052,16 +1055,16 @@ class TestTheModelCatalogMatchesMsgspec:
         ('annotated', Annotated[int, Meta(ge=1)]),
         ('decimal', decimal.Decimal),
         ('literal', Literal['a', 'b']),
-        ('dict-bytes-key', dict[bytes, int]),
-        ('dict-tuple-key', dict[tuple[int, int], str]),
-        ('list-of-raw', list[Raw]),
-        ('set', set[int]),
-        ('frozenset', frozenset[int]),
+        ('dict-bytes-key', Dict[bytes, int]),
+        ('dict-tuple-key', Dict[Tuple[int, int], str]),
+        ('list-of-raw', List[Raw]),
+        ('set', Set[int]),
+        ('frozenset', FrozenSet[int]),
         ('bare-tuple', tuple),
         ('bare-dict', dict),
         ('bare-list', list),
-        ('union', int | str),
-        ('optional', int | None),
+        ('union', Union[int, str]),
+        ('optional', Optional[int]),
         ('bytes', bytes),
         ('bytearray', bytearray),
         ('memoryview', memoryview),
