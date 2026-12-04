@@ -21,7 +21,8 @@ from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 
 from .const import DECODE_ERRORS, MSG_RAW_FROM_MEMORY, T_NODEFAULT, ErrorType, T_json_data, T_msgpack_data
 from .locate import (
-    _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence, _validate_entry
+    _can_read_field, _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence,
+    _validate_entry
 )
 from .parse_decoder import _type_error, get_decoder_model, is_model_supported
 from .parse_error import (
@@ -430,6 +431,12 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
                     # e.g. a field missing from the data
                     return _missing_value([part, *parts], keys, error_type)
             elif options.get('from_attributes'):
+                if not _can_read_field(obj, part):
+                    # msgspec does not read a field of this value: it decodes it,
+                    # or it refuses the field read itself. `getattr` may still
+                    # answer (`abc.upper` is a method), and that answer is no
+                    # evidence that the message names this field
+                    return NODEFAULT
                 try:
                     child = getattr(obj, part)
                 except (AttributeError, TypeError):

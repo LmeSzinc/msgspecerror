@@ -272,6 +272,7 @@ def resolve_error(
 - read-only: it does not modify `data`, nor the passed `error`
 - it does not decode: use `load_*_with_error_detail` for a payload
 - idempotent: an `ErrorInfoDetail` with both flags `True` is returned unchanged (the same object)
+- with `from_attributes=True` a field is confirmed only when msgspec reads that field from the value, so a `str` / `bytes` / number / container never confirms one (`getattr` answering `str.upper` is not the field `upper`)
 - `model_or_decoder` can be a model or a decoder; a decoder only supplies `.type` / `.strict` / `.dec_hook`, it is never used to decode
 - `**kwargs` must match the rules of the `convert` call that failed. Different rules locate a different entry: under `strict=False` `'1'` is a valid `int`, re-checking it with the default rules reports it as the failing one
 - the object in `data` can be any `Mapping` (a dict subclass, a `UserDict`, a `ChainMap`, a read-only mapping), the array can be a list / tuple (including subclasses)

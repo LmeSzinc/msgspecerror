@@ -10,7 +10,7 @@ from msgspecerror import (
     ErrorInfo, ErrorInfoDetail, convert_with_error_detail, load_json_with_error_detail, load_msgpack_with_error_detail,
     parse_msgspec_error, resolve_error
 )
-from msgspecerror.const import ErrorType
+from msgspecerror.const import ErrorType, MSGSPEC_0_23_PLUS
 from msgspecerror.parse_error import _has_placeholder
 
 # --- Test Models ---
@@ -32,6 +32,23 @@ class Item(Struct):
 
 class Inventory(Struct):
     items: Dict[str, Item] = {}
+
+
+class Doc(Struct):
+    """All fields have a default, so a missing one is reported by its name."""
+    upper: str = ''
+    amount: int = 0
+
+
+class DocOuter(Struct):
+    """One level of nesting, so a value is judged where it sits."""
+    inner: Doc = field(default_factory=Doc)
+
+
+class SourceDoc:
+    """A source object `from_attributes` reads: it holds the fields `Doc` declares."""
+    upper = 'u'
+    amount = 1
 
 
 T = TypeVar('T')
@@ -1018,6 +1035,83 @@ class TestDataTypeMismatch:
         assert detail.loc == ('a',)
         assert detail.error_value == 'bad'
         assert detail.error_value_resolved is True
+
+
+class TestFromAttributesObjectGate:
+    """`from_attributes` reads the data by attribute only where msgspec does.
+
+    msgspec dispatches on the value before it reads a field: a str, a number, a
+    bool, `None`, an array, a set and a buffer are refused at the root with
+    ``Expected `object` ``. Such a value can never produce a missing-field error,
+    and `getattr` answering ``str.upper`` for the field `upper` is not evidence
+    that the message names that field.
+    """
+
+    @pytest.mark.parametrize('data', [
+        'abc', b'abc', bytearray(b'ab'), memoryview(b'ab'),
+        1, 0.5, True, None, [1], (1,), {1}, frozenset({1}),
+    ], ids=lambda data: type(data).__name__)
+    def test_a_value_msgspec_does_not_read_as_an_object_confirms_nothing(self, data):
+        error = parse_msgspec_error('Object missing required field `upper` - at `$`')
+
+        detail = resolve_error(error, data, Doc, from_attributes=True)
+
+        assert detail.loc == ('upper',)
+        assert detail.loc_resolved is False
+        assert detail.error_value is UNSET
+        assert detail.error_value_resolved is False
+
+    def test_a_str_method_is_not_the_missing_field(self):
+        """The false positive this gate exists for: `abc.upper` is a method."""
+        error = parse_msgspec_error('Object missing required field `upper` - at `$`')
+
+        detail = resolve_error(error, 'abc', Doc, from_attributes=True)
+
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+
+    def test_a_source_object_is_still_confirmed(self):
+        error = parse_msgspec_error('Object missing required field `upper` - at `$`')
+
+        detail = resolve_error(error, SourceDoc(), Doc, from_attributes=True)
+
+        assert detail.loc == ('upper',)
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'u'
+        assert detail.error_value_resolved is True
+
+    def test_a_range_follows_msgspec(self):
+        """
+        A `range` is read by attribute, then by subscription, because it holds
+        no attribute by a field name. msgspec before 0.23.0 clears the failed
+        subscription and reports the field as missing; from 0.23.0 it propagates
+        the `TypeError`, so no field error can come from that call.
+        """
+        error = parse_msgspec_error('Object missing required field `upper` - at `$`')
+
+        detail = resolve_error(error, range(3), Doc, from_attributes=True)
+
+        assert detail.loc == ('upper',)
+        assert detail.loc_resolved is (not MSGSPEC_0_23_PLUS)
+        assert detail.error_value_resolved is False
+
+    def test_a_nested_value_is_judged_at_its_own_level(self):
+        error = parse_msgspec_error('Object missing required field `upper` - at `$.inner`')
+
+        detail = resolve_error(error, {'inner': 'abc'}, DocOuter, from_attributes=True)
+
+        assert detail.loc == ('inner', 'upper')
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+
+    def test_the_same_value_under_an_object_is_confirmed(self):
+        error = parse_msgspec_error('Object missing required field `upper` - at `$.inner`')
+
+        detail = resolve_error(error, {'inner': SourceDoc()}, DocOuter, from_attributes=True)
+
+        assert detail.loc == ('inner', 'upper')
+        assert detail.loc_resolved is True
+        assert detail.error_value == 'u'
 
 
 class TestResolveErrorOptions:

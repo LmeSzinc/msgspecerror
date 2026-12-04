@@ -20,10 +20,11 @@ msgspec can not read is a data error like a malformed payload, and `*_with_error
 has to report it instead of raising. A model or an option the caller got wrong
 is not data, and keeps raising `TypeError`.
 
-A cell that is still waiting for a fix is `xfail(strict=True)` with the reason.
-Strict is what makes the marker temporary: the day the behaviour is fixed the
-cell fails as an XPASS and the marker has to go. Only the two open
-`resolve_error` bugs carry one.
+Every cell of these tables is expected to pass, except the cell a comment on it
+names. A cell that is still waiting for a fix is marked `xfail(strict=True)`
+with the reason: strict is what makes the marker temporary, since the day the
+behaviour is fixed the cell fails as an XPASS and the marker has to go. The open
+cell is `resolve_error` on a model the caller got wrong.
 """
 
 import array
@@ -932,13 +933,10 @@ class TestResolveError:
         assert detail.error_value_resolved is True
 
     @pytest.mark.parametrize(
-        'kind', [
-            pytest.param(
-                kind, id=kind.key,
-                marks=pytest.mark.xfail(
-                    strict=True, reason='a missing field is not confirmed on data the model can not read as an object'))
-            for kind in INPUT_KINDS if not _reads_as_an_object(kind.make(JSON_OK))
-        ])
+        'kind', [kind for kind in INPUT_KINDS if not _reads_as_an_object(kind.make(JSON_OK))], ids=[
+            kind.key for kind in INPUT_KINDS if not _reads_as_an_object(kind.make(JSON_OK))
+        ]
+    )
     def test_from_attributes_does_not_confirm_an_unreadable_object(self, kind):
         data = kind.make(JSON_OK)
         error = parse_msgspec_error('Object missing required field `upper` - at `$`')
