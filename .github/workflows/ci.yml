@@ -2,8 +2,13 @@ name: CI
 
 on:
   push:
+    # master can release when the version was bumped, dev runs the same full
+    # pipeline so integration commits are tested before they reach master. The
+    # tag below is created only for a push to master, so a dev run stops after
+    # the checks and releases nothing.
     branches:
     - master
+    - dev
   pull_request:
   workflow_dispatch:
 
@@ -264,10 +269,12 @@ jobs:
         if-no-files-found: error
 
     # The tag is the release switch, and it is created here only: the last
-    # step of a run in which the matrix and the packaging checks passed. An
-    # old tag on another commit means the version was not bumped, which is the
-    # normal state of a fix commit and releases nothing. The release workflow
-    # never creates a tag, it only publishes the one found here.
+    # step of a run in which the matrix and the packaging checks passed. Only
+    # a push to master qualifies, so a green run on dev stops before this step
+    # and can never reach the release. An old tag on another commit means the
+    # version was not bumped, which is the normal state of a fix commit and
+    # releases nothing. The release workflow never creates a tag, it only
+    # publishes the one found here.
     - name: Tag the built version
       id: tag
       if: github.event_name == 'push' && github.ref == 'refs/heads/master'
