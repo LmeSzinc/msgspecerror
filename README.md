@@ -165,7 +165,7 @@ def load_json_with_error(
 ```
 
 - Success `(obj, NODEFAULT)`, failure `(NODEFAULT, error)`; test for failure with `obj is msgspec.NODEFAULT`
-- Data-level problems are always returned: validation failure, malformed input, truncation, invalid utf-8
+- Data-level problems are always returned: validation failure, malformed input, truncation, invalid utf-8, and a value the decoder can not read as a payload
 - Argument-level problems still raise: an illegal type hint, or a msgpack decoder passed in
 - No `guess_default` / `utf8_error` here, this family repairs nothing
 
@@ -341,7 +341,7 @@ It is recommended to set default values on every field in your model to ensure r
 
 ### 3.4 load_msgpack_with_error
 
-Parse msgpack and parse the exception when an error happens. Returns the first error on a validation failure instead of raising. Behaves like `load_json_with_error`, except the payload must be bytes-like (`bytes` / `bytearray` / `memoryview`), a `str` is rejected; a json decoder raises `TypeError`.
+Parse msgpack and parse the exception when an error happens. Returns the first error on a validation failure instead of raising. Behaves like `load_json_with_error`, except the payload is bytes-like (`bytes` / `bytearray` / `memoryview`); a `str` (or any other value the decoder can not read) comes back as a root `INPUT_REJECTED` error. A json decoder raises `TypeError`.
 
 ```python
 def load_msgpack_with_error(
@@ -379,7 +379,7 @@ def load_msgpack_with_default(
 
 The collected errors are `ErrorInfoDetail` too, see 3.3.
 
-Used exactly like `load_json_with_default`: the meaning of `guess_default`, the repair order and the three `utf8_error` modes are all the same, except the payload must be bytes-like and a `str` is rejected.
+Used exactly like `load_json_with_default`: the meaning of `guess_default`, the repair order and the three `utf8_error` modes are all the same, except the payload is bytes-like. A `str` (or any other value the decoder can not read) falls back to the root default with an `INPUT_REJECTED` error.
 
 msgpack is a binary format, so invalid utf-8 cannot be turned into a str first the way json can, which is why the repair has two levels: it first tries to fix a single string precisely, then falls back to walking the whole msgpack structure and repairing every string. See 5.3 for the details.
 
@@ -774,6 +774,7 @@ All `ErrorType` enum members and their corresponding error message formats. `<Pa
   - `"Input rejected: the same location failed again after it was repaired"` — a repair wrote a value that passed validation into one location, and the same error came back there, so the location is not where the error comes from
   - `"Input rejected: failed to solve UnicodeEncodeError"` — a lone surrogate survived every round of the json repair
   - `"Input rejected: failed to solve UnicodeDecodeError"` — a msgpack payload stayed undecodable after every round
+  - The original message of a `TypeError` / `BufferError` / `ValueError` msgspec raised because it could not read the input at all (a payload type it does not take, a non-contiguous or released buffer, an object `convert` can not index); the message is kept as it was and the error locates nothing
 - Triggered by: The msgspecerror auto-repair loop cannot fix the input, or the input cannot be judged at all (`convert_with_error_detail` on a model with a `msgspec.Raw` field and no other error, or a value msgpack cannot encode at such a field), see 5.4
 - Note: This type is internal to msgspecerror; msgspec itself never produces this error
 

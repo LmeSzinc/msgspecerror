@@ -165,7 +165,7 @@ def load_json_with_error(
 ```
 
 - 成功 `(obj, NODEFAULT)`，失败 `(NODEFAULT, error)`；判断失败请用 `obj is msgspec.NODEFAULT`
-- 数据层面的问题一律返回：校验失败、格式错误、截断、非法 utf-8
+- 数据层面的问题一律返回：校验失败、格式错误、截断、非法 utf-8，以及解码器无法读取的负载类型
 - 参数层面的错误照常抛：非法类型注解，或者传进来一个 msgpack decoder
 - 不提供 `guess_default` / `utf8_error`，这一族不修复任何东西
 
@@ -341,7 +341,7 @@ load_json_with_default 的具体修复逻辑如下：
 
 ### 3.4 load_msgpack_with_error
 
-解析 msgpack 并在发生错误时解析异常。校验失败时返回第一个错误，而不是抛异常。行为与 `load_json_with_error` 相同，区别是负载必须是 bytes-like（`bytes` / `bytearray` / `memoryview`），不能传 `str`；传 json decoder 会抛 `TypeError`。
+解析 msgpack 并在发生错误时解析异常。校验失败时返回第一个错误，而不是抛异常。行为与 `load_json_with_error` 相同，区别是负载为 bytes-like（`bytes` / `bytearray` / `memoryview`）；传 `str`（或解码器读取不了的其它值）会返回根级 `INPUT_REJECTED` 错误。传 json decoder 会抛 `TypeError`。
 
 ```python
 def load_msgpack_with_error(
@@ -379,7 +379,7 @@ def load_msgpack_with_default(
 
 收集到的错误同样是 `ErrorInfoDetail`，见 3.3。
 
-与 `load_json_with_default` 的使用一样：`guess_default` 的含义、修复顺序、`utf8_error` 的三种取值都相同，区别是负载必须是 bytes-like，不能传 `str`。
+与 `load_json_with_default` 的使用一样：`guess_default` 的含义、修复顺序、`utf8_error` 的三种取值都相同，区别是负载为 bytes-like。传 `str`（或解码器读取不了的其它值）会回退到根默认值，并收集一条 `INPUT_REJECTED` 错误。
 
 msgpack 是二进制格式，非法 utf-8 无法像 json 那样先转成 str 再修复，所以修复分两级：先尝试精确修复单条字符串，失败后回退到遍历整个 msgpack 结构逐条修复。细节见 5.3。
 
@@ -773,6 +773,7 @@ print(msgspec.json.encode(error.to_log_dict()))
   - `"Input rejected: the same location failed again after it was repaired"` — 某一位置已写入通过校验的值，同一错误又出现在同一位置，说明该位置并非错误来源
   - `"Input rejected: failed to solve UnicodeEncodeError"` — 孤立代理字符在 json 修复的每一轮中都未被解决
   - `"Input rejected: failed to solve UnicodeDecodeError"` — msgpack 数据在每一轮修复后仍无法解码
+  - msgspec 因完全无法读取输入而抛出的 `TypeError` / `BufferError` / `ValueError` 的原始消息（解码器不接受的负载类型、非连续或已释放的缓冲区、`convert` 无法索引的对象）；消息保持原样，错误不指向任何位置
 - 触发条件：msgspecerror 无法修复输入，或输入无法判定（`convert_with_error_detail` 遇到带 `msgspec.Raw` 字段的模型且没有别的错误，或该位置的值 msgpack 编不出），见 5.4
 - 注意：此类型由 msgspecerror 内部使用，msgspec 本身不会产生这类错误
 

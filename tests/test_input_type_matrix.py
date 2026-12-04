@@ -20,11 +20,10 @@ msgspec can not read is a data error like a malformed payload, and `*_with_error
 has to report it instead of raising. A model or an option the caller got wrong
 is not data, and keeps raising `TypeError`.
 
-A cell that does not satisfy its contract yet is `xfail(strict=True)` with the
-reason. Strict is what makes the marker temporary: the day the behaviour is
-fixed the cell fails as an XPASS and the marker has to go. The `convert_*` cells
-are only marked on a msgspec that refuses those objects, so the same file is
-correct on every supported version.
+A cell that is still waiting for a fix is `xfail(strict=True)` with the reason.
+Strict is what makes the marker temporary: the day the behaviour is fixed the
+cell fails as an XPASS and the marker has to go. Only the two open
+`resolve_error` bugs carry one.
 """
 
 import array
@@ -411,34 +410,6 @@ def _msgspec_answer(entry, data, model):
         return 'raised', e
 
 
-def _convert_refuses(kind):
-    """Whether msgspec.convert itself raises for this object on this build."""
-    try:
-        msgspec.convert(kind.make(JSON_OK), type=Rep)
-    except TypeError:
-        return True
-    except Exception:
-        return False
-    return False
-
-
-def _xfail(kinds, reason):
-    """Params for a family of cells that does not satisfy its contract yet."""
-    return [pytest.param(kind, id=kind.key, marks=pytest.mark.xfail(strict=True, reason=reason)) for kind in kinds]
-
-
-def _convert_params():
-    """Params for the convert entries: a cell is xfail only where msgspec refuses it."""
-    return [
-        pytest.param(
-            kind, id=kind.key,
-            marks=pytest.mark.xfail(
-                strict=True, reason='msgspec.convert raises for this object here, the entry must answer')
-            if _convert_refuses(kind) else ())
-        for kind in INPUT_KINDS
-    ]
-
-
 def _assert_unreadable_data(entry, kind, model, expected_default):
     """One data type msgspec can not read comes back as a root error, not a raise."""
     result, errors = _answered(entry, kind.make(PAYLOAD_OK[entry.codec]), model)
@@ -513,8 +484,7 @@ class TestLoadJsonWithError:
         assert _answer(self.ENTRY, kind.make(raw), Rep) == expected, (kind.key, name)
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('json'), 'a data type the decoder can not read must come back as a root error, not raise')
+        'kind', refused_kinds('json'), ids=[kind.key for kind in refused_kinds('json')]
     )
     def test_an_unreadable_data_type_is_a_root_error(self, kind):
         _assert_unreadable_data(self.ENTRY, kind, Rep, NODEFAULT)
@@ -579,8 +549,7 @@ class TestLoadJsonWithErrorDetail:
         assert errors[0].error_value_resolved is False
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('json'), 'a data type the decoder can not read must come back as a root error, not raise')
+        'kind', refused_kinds('json'), ids=[kind.key for kind in refused_kinds('json')]
     )
     def test_an_unreadable_data_type_is_a_root_error(self, kind):
         _assert_unreadable_data(self.ENTRY, kind, Rep, NODEFAULT)
@@ -630,8 +599,7 @@ class TestLoadJsonWithDefault:
         assert errors[0].loc_resolved is False
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('json'), 'a data type the decoder can not read must fall back, not raise')
+        'kind', refused_kinds('json'), ids=[kind.key for kind in refused_kinds('json')]
     )
     @pytest.mark.parametrize('model,expected', [(Rep, Rep()), (Req, NODEFAULT)], ids=['all-defaults', 'required'])
     def test_an_unreadable_data_type_is_a_root_error(self, kind, model, expected):
@@ -666,14 +634,11 @@ class TestLoadMsgpackWithError:
         assert _answer(self.ENTRY, kind.make(raw), Rep) == expected, (kind.key, name)
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('msgpack'), 'a data type the decoder can not read must come back as a root error, not raise')
+        'kind', refused_kinds('msgpack'), ids=[kind.key for kind in refused_kinds('msgpack')]
     )
     def test_an_unreadable_data_type_is_a_root_error(self, kind):
         _assert_unreadable_data(self.ENTRY, kind, Rep, NODEFAULT)
 
-    @pytest.mark.xfail(
-        strict=True, reason='a str payload must come back as a root error, not raise')
     def test_a_str_payload_is_a_root_error(self):
         """The case the review started from: `str` is bytes-like nowhere but json."""
         _assert_unreadable_data(self.ENTRY, BY_KIND['str'], Rep, NODEFAULT)
@@ -723,8 +688,7 @@ class TestLoadMsgpackWithErrorDetail:
         assert errors[0].error_value_resolved is False
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('msgpack'), 'a data type the decoder can not read must come back as a root error, not raise')
+        'kind', refused_kinds('msgpack'), ids=[kind.key for kind in refused_kinds('msgpack')]
     )
     def test_an_unreadable_data_type_is_a_root_error(self, kind):
         _assert_unreadable_data(self.ENTRY, kind, Rep, NODEFAULT)
@@ -772,15 +736,12 @@ class TestLoadMsgpackWithDefault:
         assert errors[0].loc_resolved is False
 
     @pytest.mark.parametrize(
-        'kind', _xfail(
-            refused_kinds('msgpack'), 'a data type the decoder can not read must fall back, not raise')
+        'kind', refused_kinds('msgpack'), ids=[kind.key for kind in refused_kinds('msgpack')]
     )
     @pytest.mark.parametrize('model,expected', [(Rep, Rep()), (Req, NODEFAULT)], ids=['all-defaults', 'required'])
     def test_an_unreadable_data_type_is_a_root_error(self, kind, model, expected):
         _assert_unreadable_data(self.ENTRY, kind, model, expected)
 
-    @pytest.mark.xfail(
-        strict=True, reason='a str payload must fall back to the root default, not raise')
     def test_a_str_payload_falls_back(self):
         _assert_unreadable_data(self.ENTRY, BY_KIND['str'], Rep, Rep())
 
@@ -801,7 +762,7 @@ class TestConvertWithError:
 
     ENTRY = CONVERT_ERROR
 
-    @pytest.mark.parametrize('kind', _convert_params())
+    @pytest.mark.parametrize('kind', INPUT_KINDS, ids=KIND_IDS)
     def test_every_data_type_follows_msgspec(self, kind):
         _assert_follows_msgspec(self.ENTRY, kind, Rep, NODEFAULT)
 
@@ -836,7 +797,7 @@ class TestConvertWithErrorDetail:
 
     ENTRY = CONVERT_DETAIL
 
-    @pytest.mark.parametrize('kind', _convert_params())
+    @pytest.mark.parametrize('kind', INPUT_KINDS, ids=KIND_IDS)
     def test_every_data_type_follows_msgspec(self, kind):
         _assert_follows_msgspec(self.ENTRY, kind, Rep, NODEFAULT)
 
@@ -887,7 +848,7 @@ class TestConvertWithDefault:
 
     ENTRY = CONVERT_DEFAULT
 
-    @pytest.mark.parametrize('kind', _convert_params())
+    @pytest.mark.parametrize('kind', INPUT_KINDS, ids=KIND_IDS)
     @pytest.mark.parametrize('model,expected', [(Rep, Rep()), (Req, NODEFAULT)], ids=['all-defaults', 'required'])
     def test_every_data_type_follows_msgspec(self, kind, model, expected):
         _assert_follows_msgspec(self.ENTRY, kind, model, expected)
@@ -968,11 +929,13 @@ class TestResolveError:
         assert detail.error_value_resolved is True
 
     @pytest.mark.parametrize(
-        'kind',
-        _xfail(
-            [kind for kind in INPUT_KINDS if not _reads_as_an_object(kind.make(JSON_OK))],
-            'a missing field is not confirmed on data the model can not read as an object')
-    )
+        'kind', [
+            pytest.param(
+                kind, id=kind.key,
+                marks=pytest.mark.xfail(
+                    strict=True, reason='a missing field is not confirmed on data the model can not read as an object'))
+            for kind in INPUT_KINDS if not _reads_as_an_object(kind.make(JSON_OK))
+        ])
     def test_from_attributes_does_not_confirm_an_unreadable_object(self, kind):
         data = kind.make(JSON_OK)
         error = parse_msgspec_error('Object missing required field `upper` - at `$`')
@@ -1002,7 +965,6 @@ class TestResolveError:
     @pytest.mark.parametrize('message', INPUT_REJECTED_MESSAGES, ids=[
         message.split(': ')[-1][:40].replace(' ', '-') for message in INPUT_REJECTED_MESSAGES
     ])
-    @pytest.mark.xfail(strict=True, reason='a verdict about the call locates nothing, it is not a root error')
     def test_an_input_rejected_verdict_is_not_confirmed(self, message):
         verdict = ErrorInfo(msg=message, type=ErrorType.INPUT_REJECTED, loc=())
 

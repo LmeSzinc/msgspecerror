@@ -427,6 +427,58 @@ class TestUserCodeErrorsByCause:
         assert info.type is ErrorType.TYPE_MISMATCH
 
 
+class TestUnreadableInputErrors:
+    """
+    A bare exception without a cause is the codec refusing the value it got.
+
+    `TypeError`, `BufferError` and the plain `ValueError` of a released view are
+    how msgspec reports a value it can not read at all. The model probe is what
+    tells such an error from a caller bug, so this layer reports the verdict
+    without classifying the text, and there is no path to read: msgspec stopped
+    before it reached a value.
+    """
+
+    @pytest.mark.parametrize('error, message', [
+        (TypeError("a bytes-like object is required, not 'str'"), "a bytes-like object is required, not 'str'"),
+        (BufferError('memoryview: underlying buffer is not C-contiguous'), 'memoryview: underlying buffer is not C-contiguous'),
+        (ValueError('operation forbidden on released memoryview object'), 'operation forbidden on released memoryview object'),
+        # A path-shaped text is not a path here: this verdict has no location
+        (TypeError('Expected `int`, got `str` - at `$.a`'), 'Expected `int`, got `str` - at `$.a`'),
+    ], ids=['type-error', 'buffer-error', 'released-view', 'path-shaped-text'])
+    def test_a_bare_exception_is_input_rejected_without_a_location(self, error, message):
+        info = parse_msgspec_error(error)
+
+        assert info.type is ErrorType.INPUT_REJECTED
+        assert info.msg == message
+        assert info.loc == ()
+
+    def test_a_decoders_payload_verdict_is_reported(self):
+        """The case the payload matrix is built on: msgpack given a str."""
+        try:
+            msgspec.msgpack.decode('{"a": 1}')
+        except TypeError as e:
+            info = parse_msgspec_error(e)
+        else:  # pragma: no cover - the decode has to fail
+            raise AssertionError('the decode should have failed')
+
+        assert info.type is ErrorType.INPUT_REJECTED
+        assert info.loc == ()
+
+    def test_a_released_view_is_reported(self):
+        view = memoryview(b'{"a": 1}')
+        view.release()
+
+        try:
+            msgspec.json.decode(view)
+        except ValueError as e:
+            info = parse_msgspec_error(e)
+        else:  # pragma: no cover - the decode has to fail
+            raise AssertionError('the decode should have failed')
+
+        assert info.type is ErrorType.INPUT_REJECTED
+        assert info.loc == ()
+
+
 class TestTokenTypeMismatch:
     """TOKEN_TYPE_MISMATCH — messages like "Expected `<type>` - at <Path>"
     without ", got `<B>`"."""

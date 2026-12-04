@@ -13,6 +13,7 @@ failed. `_type_error()` stays the one builder of the wrong-format message, for
 both the inline check and this module.
 """
 
+from msgspec import convert
 from msgspec.json import Decoder as JsonDecoder
 from msgspec.msgpack import Decoder as MsgpackDecoder
 
@@ -75,6 +76,54 @@ def get_decoder_model(decoder_or_model, expected_decoder=None, options=None, cal
     if options:
         resolved.update(options)
     return decoder_or_model, model, resolved
+
+
+def is_model_supported(model_or_decoder, model, options=None, codec=None):
+    """
+    Check whether msgspec can use the model and the conversion options at all.
+
+    A bare `TypeError` from a decode or convert call does not say who got it
+    wrong: msgspec reports a model it does not support and a value it can not
+    read in exactly the same way. The model is the finite side of that
+    question, so the failure path asks msgspec to build the same schema again
+    without any data: a `TypeError` here means the model or an option is the
+    caller's bug, while any other outcome means the schema was built and the
+    data was the problem.
+
+    Only a failure path calls this, so a call that succeeds pays nothing. A
+    decoder argument is never probed: a decoder that exists has already passed
+    the same checks when it was built.
+
+    Args:
+        model_or_decoder (type | Decoder): The argument the public entry got.
+            A decoder is accepted as it is, since it could only be built from
+            a model msgspec already accepted
+        model (Any): The target type, already resolved from the argument
+        options (dict | None): Options of the equivalent `msgspec.convert`
+            call. Defaults to None, no option
+        codec (str | None): 'json' or 'msgpack' for a load family, None for a
+            convert family. Defaults to None
+
+    Returns:
+        bool: True when msgspec can build the schema, False when it refuses
+            the model or an option with `TypeError`
+    """
+    cls = type(model_or_decoder)
+    if cls is JsonDecoder or cls is MsgpackDecoder:
+        return True
+    try:
+        if codec == 'json':
+            JsonDecoder(model)
+        elif codec == 'msgpack':
+            MsgpackDecoder(model)
+        else:
+            convert(None, type=model, **(options or {}))
+    except TypeError:
+        return False
+    except Exception:
+        # The schema was built: msgspec got far enough to judge the probe value
+        return True
+    return True
 
 
 def _type_error(caller, wanted, received):
