@@ -20,11 +20,10 @@ msgspec can not read is a data error like a malformed payload, and `*_with_error
 has to report it instead of raising. A model or an option the caller got wrong
 is not data, and keeps raising `TypeError`.
 
-Every cell of these tables is expected to pass, except the cell a comment on it
-names. A cell that is still waiting for a fix is marked `xfail(strict=True)`
-with the reason: strict is what makes the marker temporary, since the day the
-behaviour is fixed the cell fails as an XPASS and the marker has to go. The open
-cell is `resolve_error` on a model the caller got wrong.
+Every cell of these tables is expected to pass. A cell that is still waiting for
+a fix is marked `xfail(strict=True)` with the reason: strict is what makes the
+marker temporary, since the day the behaviour is fixed the cell fails as an
+XPASS and the marker has to go.
 """
 
 import array
@@ -977,12 +976,27 @@ class TestResolveError:
         assert detail.error_value_resolved is False
 
     @pytest.mark.parametrize('label,model', BAD_MODELS, ids=BAD_MODEL_IDS)
-    @pytest.mark.xfail(strict=True, reason='a model the caller got wrong must raise, not answer with a flag')
     def test_a_bad_model_raises(self, label, model):
         error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
 
         with pytest.raises(TypeError, match='is not supported'):
             resolve_error(error, {'a': 'x'}, model)
+
+    def test_a_bad_model_raises_before_the_walk(self):
+        """A model msgspec refuses is a caller bug even when the error is done."""
+        resolved = ErrorInfoDetail(
+            msg='Expected `int`, got `str` - at `$.a`', type=ErrorType.TYPE_MISMATCH, loc=('a',),
+            error_value='x', loc_resolved=True, error_value_resolved=True)
+
+        with pytest.raises(TypeError, match='is not supported'):
+            resolve_error(resolved, {'a': 'x'}, ClassVar[int])
+
+    @pytest.mark.parametrize('label,kwargs', BAD_OPTIONS, ids=BAD_OPTION_IDS)
+    def test_a_bad_option_raises(self, label, kwargs):
+        error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
+
+        with pytest.raises(TypeError):
+            resolve_error(error, {'a': 'x'}, Rep, **kwargs)
 
     @pytest.mark.parametrize('loc', ['a', 1, None, {'a': 1}, ['a', object()]], ids=[
         'str', 'int', 'none', 'dict', 'list-with-object'

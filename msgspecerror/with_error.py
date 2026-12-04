@@ -24,7 +24,7 @@ from .locate import (
     _can_read_field, _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence,
     _validate_entry
 )
-from .parse_decoder import _type_error, get_decoder_model, is_model_supported
+from .parse_decoder import _type_error, get_decoder_model, is_model_supported, probe_model
 from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path, _render_error,
     is_invalid_utf8_decode_error, parse_msgspec_error
@@ -443,10 +443,10 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
                     # e.g. a field missing from the source object
                     return _missing_value([part, *parts], keys, error_type)
             else:
-                # The model is read by name, but the data is neither a mapping
-                # nor a source object, so no name can address it. That is the
-                # location, the data and the model disagreeing, not a field the
-                # data happens to be missing
+                # The model is read by name, but msgspec does not read the data
+                # that way: it is neither a mapping nor a source object, so no
+                # name can address it. That is the location, the data and the
+                # model disagreeing, not a field the data happens to be missing
                 return NODEFAULT
             keys.append(part)
             obj = value = child
@@ -474,7 +474,9 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
     the actual key, collecting the offending value on the way.
 
     It is read-only: `data` and `error` are never modified, and no exception is
-    raised for a location that doesn't match the data / model.
+    raised for a location that doesn't match the data / model. A model or an
+    option msgspec can not use is not a location question: that is a `TypeError`
+    here, like in every other entry of this package.
 
     Read-only does not mean side effect free. To find which entry failed, the
     entries around the error are validated again, so any user code the
@@ -504,6 +506,13 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             override the decoder ones. Pass whatever the failing call passed,
             e.g. `strict=False`: validation rules decide which entry fails, so
             a key searched with other rules can point at the wrong entry.
+
+    Raises:
+        TypeError: if `model_or_decoder` is a model or the options are an
+            argument msgspec refuses (`Type '...' is not supported`,
+            `dec_hook must be callable`). It is raised as msgspec raises it,
+            before anything is walked, so a caller never reads "the location
+            was not confirmed" out of a call whose model was never usable.
 
     Returns:
         ErrorInfoDetail: `loc` with every `...` / `...key` replaced by the real
@@ -550,11 +559,23 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             print(detail.error_value)
             # ABC
     """
+    # The model and the options are part of the call, not of the data. A model
+    # msgspec can not use is a caller bug in every entry, so it is raised here
+    # before the early answers: a caller must not read "this error was already
+    # resolved" from a call whose model was never usable. A decoder was built
+    # from a model msgspec accepted, so only a typehint is asked.
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    if decoder is None:
+        refusal = probe_model(model, options)
+        if refusal is not None:
+            raise refusal
+
     if isinstance(error, ErrorInfoDetail) and error.loc_resolved and error.error_value_resolved:
         # Fully resolved, walking again can not add anything. It is still a
         # value that leaves the package, so a caller-built detail is rendered
         # like one of ours; ours hold no marker and come back as they are.
         return _render_error(error)
+
     if isinstance(error, ErrorInfo):
         # The error is the caller's: an internal caller passes what the parse
         # layer returned, a caller of this function may have built it by hand.
@@ -587,7 +608,6 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
         # together with the path text it was split from
         error, text = _parse_msgspec_error_with_path(error)
 
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     return _resolve_error_with(error, data, model, options, text)
 
 
@@ -696,15 +716,17 @@ def convert_with_error(data, model_or_decoder, **kwargs):
         tuple[Any, ErrorInfo | NODEFAULT]: (obj, NODEFAULT) on success,
             (NODEFAULT, error) on failure
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
         return NODEFAULT, parse_msgspec_error(e)
     except Exception as e:
         # A bare exception means either the value or the model can not be read
-        # at all; the model probe tells the caller's bug from bad data
-        if not is_model_supported(model_or_decoder, model, options):
+        # at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model, options):
             raise
         return NODEFAULT, parse_msgspec_error(e)
 
@@ -770,8 +792,9 @@ def load_json_with_error(data, model_or_decoder):
         return NODEFAULT, parse_msgspec_error(e)
     except Exception as e:
         # A payload type the decoder can not read is bad data, not a caller bug;
-        # only a model / option msgspec refuses is still raised
-        if not is_model_supported(model_or_decoder, model, codec='json'):
+        # only a model / option msgspec refuses is still raised. A decoder was
+        # built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
             raise
         return NODEFAULT, parse_msgspec_error(e)
 
@@ -837,8 +860,9 @@ def load_msgpack_with_error(data, model_or_decoder):
         return NODEFAULT, parse_msgspec_error(e)
     except Exception as e:
         # A payload type the decoder can not read is bad data, not a caller bug;
-        # only a model / option msgspec refuses is still raised
-        if not is_model_supported(model_or_decoder, model, codec='msgpack'):
+        # only a model / option msgspec refuses is still raised. A decoder was
+        # built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
             raise
         return NODEFAULT, parse_msgspec_error(e)
 
@@ -891,7 +915,7 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
         tuple[Any, ErrorInfoDetail | NODEFAULT]: (obj, NODEFAULT) on success,
             (NODEFAULT, detail) on failure
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
@@ -899,8 +923,9 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
     except Exception as e:
         # A bare exception means either the value or the model can not be read
         # at all; the model probe tells the caller's bug from bad data. There is
-        # no verdict to walk: the error located nothing
-        if not is_model_supported(model_or_decoder, model, options):
+        # no verdict to walk: the error located nothing. A decoder was built
+        # from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model, options):
             raise
         return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 
@@ -992,8 +1017,9 @@ def load_json_with_error_detail(data, model_or_decoder):
     except Exception as e:
         # A payload type the decoder can not read is bad data, not a caller bug;
         # only a model / option msgspec refuses is still raised. Nothing was
-        # decoded, so there is no value to walk and nothing to locate
-        if not is_model_supported(model_or_decoder, model, codec='json'):
+        # decoded, so there is no value to walk and nothing to locate. A decoder
+        # was built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
             raise
         return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 
@@ -1167,8 +1193,9 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
     except Exception as e:
         # A payload type the decoder can not read is bad data, not a caller bug;
         # only a model / option msgspec refuses is still raised. Nothing was
-        # decoded, so there is no value to walk and nothing to locate
-        if not is_model_supported(model_or_decoder, model, codec='msgpack'):
+        # decoded, so there is no value to walk and nothing to locate. A decoder
+        # was built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
             raise
         return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 

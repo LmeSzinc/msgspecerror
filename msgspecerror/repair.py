@@ -1394,8 +1394,10 @@ def load_json_with_default(
                 return _handle_root_error(model, error, guess_default=guess_default)
         except Exception as error:
             # A bare exception means either the payload or the model can not be
-            # read at all; the model probe tells the caller's bug from bad data
-            if not is_model_supported(model_or_decoder, model, codec='json'):
+            # read at all; the model probe tells the caller's bug from bad data.
+            # A decoder was built from a model msgspec accepted, so only a
+            # typehint is asked
+            if decoder is None and not is_model_supported(model):
                 raise
             return _handle_root_error(model, error, guess_default=guess_default)
 
@@ -1505,8 +1507,10 @@ def load_msgpack_with_default(
         error = failure
     except Exception as failure:
         # A bare exception means either the payload or the model can not be
-        # read at all; the model probe tells the caller's bug from bad data
-        if not is_model_supported(model_or_decoder, model, codec='msgpack'):
+        # read at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model):
             raise
         error = failure
 
@@ -1709,7 +1713,7 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
         tuple[Any, List[ErrorInfoDetail]]: (result, errors) validated result and a
             list of collected errors. See load_json_with_default for the details.
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), []
     except ValidationError as e:
@@ -1733,7 +1737,9 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
             undo=_RepairJournal(restorable=True))
     except Exception as e:
         # A bare exception means either the value or the model can not be read
-        # at all; the model probe tells the caller's bug from bad data
-        if not is_model_supported(model_or_decoder, model, options):
+        # at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model, options):
             raise
         return _handle_root_error(model, e, guess_default=guess_default)

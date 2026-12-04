@@ -272,6 +272,7 @@ def resolve_error(
 - 只读：不修改 `data`，也不修改传入的 `error`
 - 不做解码：payload 请走 `load_*_with_error_detail`
 - 幂等：两个标记都为 `True` 的 `ErrorInfoDetail` 会原样返回（同一个对象）
+- 模型或参数不被 msgspec 接受时仍然抛 `TypeError`，与其它入口一致：只有位置与数据对不上才会返回 `loc_resolved=False`
 - `from_attributes=True` 时，只有 msgspec 能从该值读出这个字段时才会确认位置，所以 `str` / `bytes` / 数字 / 容器永远不会确认字段（`getattr` 拿到的 `str.upper` 不是字段 `upper`）
 - `model_or_decoder` 可以是模型或 decoder；decoder 只提供 `.type` / `.strict` / `.dec_hook`，不会用它解码
 - `**kwargs` 必须与失败那次 `convert` 的规则一致。规则不同会定位到另一个条目：`strict=False` 下 `'1'` 是合法的 `int`，用默认规则复核就会把它当成失败项

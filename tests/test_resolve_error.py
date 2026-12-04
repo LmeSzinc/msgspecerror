@@ -1,5 +1,5 @@
 """Tests for `resolve_error` and `ErrorInfoDetail`."""
-from typing import Dict, Final, Generic, List, NewType, Optional, Set, Tuple, TypeVar, Union
+from typing import ClassVar, Dict, Final, Generic, List, NewType, Optional, Set, Tuple, TypeVar, Union
 
 import msgspec
 import pytest
@@ -1112,6 +1112,52 @@ class TestFromAttributesObjectGate:
         assert detail.loc == ('inner', 'upper')
         assert detail.loc_resolved is True
         assert detail.error_value == 'u'
+
+
+class TestModelIsSupported:
+    """A model or an option msgspec refuses is a caller bug, not a location."""
+
+    BAD_MODELS = [12345, 'int', object(), ClassVar[int]]
+
+    @pytest.mark.parametrize('model', BAD_MODELS, ids=lambda model: type(model).__name__)
+    def test_a_bad_model_raises(self, model):
+        error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
+
+        with pytest.raises(TypeError, match='is not supported'):
+            resolve_error(error, {'a': 'x'}, model)
+
+    def test_a_bad_model_raises_before_a_resolved_detail_is_returned(self):
+        error = ErrorInfoDetail(
+            msg='m', type=ErrorType.TYPE_MISMATCH, loc=('a',),
+            error_value='x', loc_resolved=True, error_value_resolved=True)
+
+        with pytest.raises(TypeError, match='is not supported'):
+            resolve_error(error, {'a': 'x'}, ClassVar[int])
+
+    def test_a_bad_option_raises(self):
+        error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
+
+        with pytest.raises(TypeError, match='dec_hook must be callable'):
+            resolve_error(error, {'a': 'x'}, Doc, dec_hook=123)
+
+    def test_a_decoder_is_not_probed(self):
+        """A decoder that exists was built from a model msgspec already accepted."""
+        error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
+
+        detail = resolve_error(error, {'a': 'x'}, msgspec.json.Decoder(Doc))
+
+        assert detail.loc == ('a',)
+        assert detail.loc_resolved is True
+
+    def test_data_that_does_not_match_still_answers(self):
+        """The new check is about the model, the location rules are unchanged."""
+        error = parse_msgspec_error('Expected `int`, got `str` - at `$.a`')
+
+        detail = resolve_error(error, 42, Doc)
+
+        assert detail.loc == ('a',)
+        assert detail.loc_resolved is False
+        assert detail.error_value is UNSET
 
 
 class TestResolveErrorOptions:

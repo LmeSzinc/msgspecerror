@@ -78,9 +78,9 @@ def get_decoder_model(decoder_or_model, expected_decoder=None, options=None, cal
     return decoder_or_model, model, resolved
 
 
-def is_model_supported(model_or_decoder, model, options=None, codec=None):
+def probe_model(model, options=None):
     """
-    Check whether msgspec can use the model and the conversion options at all.
+    Ask msgspec whether it can use the model and the conversion options.
 
     A bare `TypeError` from a decode or convert call does not say who got it
     wrong: msgspec reports a model it does not support and a value it can not
@@ -90,40 +90,53 @@ def is_model_supported(model_or_decoder, model, options=None, codec=None):
     caller's bug, while any other outcome means the schema was built and the
     data was the problem.
 
-    Only a failure path calls this, so a call that succeeds pays nothing. A
-    decoder argument is never probed: a decoder that exists has already passed
-    the same checks when it was built.
+    Only a caller that holds a typehint probes. A decoder argument needs no
+    check: a decoder that exists was built from a model msgspec already
+    accepted, so the entry skips the probe when it was given one.
+
+    `msgspec.convert` is the entry point used, not a decoder: a decoder is built
+    once and decodes many times, so constructing one just to throw it away pays
+    for state nothing here reads. Both go through the same schema build in the
+    codec (`TypeNode_Convert`), so the verdict is the same. `convert` also
+    validates the options of the failed call, which a decoder construction does
+    not.
 
     Args:
-        model_or_decoder (type | Decoder): The argument the public entry got.
-            A decoder is accepted as it is, since it could only be built from
-            a model msgspec already accepted
-        model (Any): The target type, already resolved from the argument
+        model (Any): The target type the entry resolved from its argument
         options (dict | None): Options of the equivalent `msgspec.convert`
             call. Defaults to None, no option
-        codec (str | None): 'json' or 'msgpack' for a load family, None for a
-            convert family. Defaults to None
+
+    Returns:
+        TypeError | None: The refusal msgspec raises for the model or an
+            option, None when the schema was built
+    """
+    try:
+        convert(None, type=model, **(options or {}))
+    except TypeError as error:
+        return error
+    except Exception:
+        # The schema was built: msgspec got far enough to judge the probe value
+        return None
+    return None
+
+
+def is_model_supported(model, options=None):
+    """
+    Check whether msgspec can use the model and the conversion options at all.
+
+    Only a failure path calls this, so a call that succeeds pays nothing, and
+    only a typehint needs it: see `probe_model()`.
+
+    Args:
+        model (Any): The target type the entry resolved from its argument
+        options (dict | None): Options of the equivalent `msgspec.convert`
+            call. Defaults to None, no option
 
     Returns:
         bool: True when msgspec can build the schema, False when it refuses
             the model or an option with `TypeError`
     """
-    cls = type(model_or_decoder)
-    if cls is JsonDecoder or cls is MsgpackDecoder:
-        return True
-    try:
-        if codec == 'json':
-            JsonDecoder(model)
-        elif codec == 'msgpack':
-            MsgpackDecoder(model)
-        else:
-            convert(None, type=model, **(options or {}))
-    except TypeError:
-        return False
-    except Exception:
-        # The schema was built: msgspec got far enough to judge the probe value
-        return True
-    return True
+    return probe_model(model, options) is None
 
 
 def _type_error(caller, wanted, received):
