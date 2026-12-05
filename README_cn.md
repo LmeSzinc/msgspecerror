@@ -116,9 +116,9 @@ print(errors)
 pip install msgspecerror
 ```
 
-msgspecerror 版本与 msgspec 版本是强绑定的，假设你的项目正在使用 `msgspec>=0.23.0` ，那么你应该安装 `msgspecerror>=0.23.0`，这通常会安装 `msgspecerror==0.23.0.0`。
+msgspecerror 版本与 msgspec 版本是强绑定的，假设你的项目正在使用 `msgspec>=0.23.0` ，那么你应该安装 `msgspecerror>=0.23.0`，这通常会安装 `msgspecerror==0.23.0.1`。
 
-`msgspecerror==0.23.0.0` 将支持解析 `msgspec>=0.18.6,<=0.23.0`。
+`msgspecerror==0.23.0.1` 将支持解析 `msgspec>=0.18.6,<=0.23.0`。
 
 ## 2. 工作原理
 
