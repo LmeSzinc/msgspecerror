@@ -20,7 +20,7 @@ import pytest
 from msgspec import NODEFAULT, Struct
 
 from msgspecerror import (
-    convert_with_default, convert_with_error_detail, load_json_with_default, load_json_with_error,
+    ErrorType, convert_with_default, convert_with_error_detail, load_json_with_default, load_json_with_error,
     load_json_with_error_detail, load_msgpack_with_default, load_msgpack_with_error, load_msgpack_with_error_detail
 )
 
@@ -272,15 +272,23 @@ class TestMsgpackPayloadTypes:
 
 
 class TestAnUnsupportedPayloadType:
-    """A payload type msgspec does not take is a caller bug, and it is raised."""
+    """A payload type msgspec can not read is a data error, and it is reported."""
 
     def test_a_str_where_msgpack_is_expected(self):
-        with pytest.raises(TypeError):
-            load_msgpack_with_default('{"a": 1}', Rep)
+        result, errors = load_msgpack_with_default('{"a": 1}', Rep)
+
+        assert result == Rep()
+        assert [error.type for error in errors] == [ErrorType.INPUT_REJECTED]
+        assert errors[0].loc == ()
+        assert errors[0].loc_resolved is False
 
     def test_a_list_is_not_a_payload(self):
-        with pytest.raises(TypeError):
-            load_json_with_default(['a'], Rep)
+        result, errors = load_json_with_default(['a'], Rep)
+
+        assert result == Rep()
+        assert [error.type for error in errors] == [ErrorType.INPUT_REJECTED]
+        assert errors[0].loc == ()
+        assert errors[0].loc_resolved is False
 
 
 class TestConvertTakesAnObject:

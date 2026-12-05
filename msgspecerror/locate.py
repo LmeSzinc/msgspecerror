@@ -24,7 +24,7 @@ repair engine imports from this module, not the other way around.
 from collections.abc import Mapping
 from typing import Any, Dict, List
 
-from msgspec import NODEFAULT, DecodeError, EncodeError, Raw, ValidationError, convert
+from msgspec import NODEFAULT, DecodeError, EncodeError, Raw, Struct, ValidationError, convert
 from msgspec.msgpack import decode as decode_msgpack, encode as encode_msgpack
 
 from .parse_error import _parse_msgspec_error_marked
@@ -126,6 +126,74 @@ def _is_writable_sequence(obj):
         bool: True if the data can be repaired in place
     """
     return isinstance(obj, _WRITABLE_SEQUENCE_TYPES)
+
+
+class _PROBE(Struct):
+    """
+    The model `_can_read_field()` probes with.
+
+    One field, typed `Any` with a default: the probe only asks whether msgspec
+    reads a field from the value at all, and never looks at the value it gets.
+    The name is one a model does not declare, so a source object that happens to
+    hold it is read like any other field and never confused with the field the
+    walk is on.
+    """
+
+    msgspecerror_probe: Any = None
+
+
+def _can_read_field(obj, name):
+    """
+    Check whether msgspec reads the field `name` from the data.
+
+    `from_attributes=True` makes msgspec read a struct / dataclass model from a
+    value's attributes, but not every value is read that way. A `str`, a number,
+    a container, a datetime, a UUID, a `Decimal`, an enum member: msgspec has a
+    decoder of its own for each of them, and it refuses a struct model on one of
+    them before it looks for a field. Such a value can not produce a missing-field
+    error, and `getattr` answering it is no evidence either: `abc.upper` is a
+    method, not the field `upper`.
+
+    Which values those are is asked of msgspec itself, so this module keeps no
+    list of types that can drift from the codec: a probe model declaring one
+    field is converted, and the value goes through the same dispatch the failed
+    call went through. A value that only supports subscription (`range`, an
+    `array`, an `mmap`) refuses the probe's field name with a `TypeError`: it
+    reads an attribute when one exists and falls back to `obj[name]` otherwise,
+    and msgspec before 0.23.0 clears that failure while 0.23.0 propagates it. The
+    attribute of the real name settles that case, since it is the name msgspec
+    would have read.
+
+    Only a failed call reaches the walk, and only an object-model level of it
+    reaches this, so a successful call pays nothing.
+
+    Reading an attribute runs the property behind it, and the walk reads it again
+    to collect the value: an attribute that runs code runs it twice. That is the
+    order `resolve_error()` already pays, since locating an entry validates it
+    again.
+
+    Args:
+        obj (Any): The raw data at an error location
+        name (str): The field being read at this level, as the path spells it
+
+    Returns:
+        bool: True when msgspec reports an error about that field, False when it
+            refuses the value, or the field read, itself
+    """
+    try:
+        convert(obj, type=_PROBE, from_attributes=True)
+    except ValidationError:
+        # The value was refused before a field was read (``Expected `object` ``)
+        return False
+    except TypeError:
+        # The value refuses the subscript fallback, so only an attribute that
+        # exists is read. msgspec 0.23.0 and later report it this way
+        try:
+            getattr(obj, name)
+        except (AttributeError, TypeError):
+            return False
+        return True
+    return True
 
 
 # The model kinds whose data is an object with attributes. A TypedDict is a dict

@@ -11,7 +11,7 @@ from .locate import (
     _DECODE_KWARGS, _WRITABLE_SEQUENCE_TYPES, _attribute_snapshot, _find_failing_dict_key, _find_failing_dict_value,
     _get_index_model, _get_item_model, _is_mapping, _is_writable_mapping, _is_writable_sequence, _pin_raw
 )
-from .parse_decoder import _type_error, get_decoder_model
+from .parse_decoder import _type_error, get_decoder_model, is_model_supported
 from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_marked,
     _parse_msgspec_error_with_path, is_invalid_utf8_decode_error, parse_msgspec_error
@@ -1259,7 +1259,9 @@ def load_json_with_default(
     Decodes bytes, substituting defaults for fields that fail validation or have invalid unicode.
 
     Args:
-        data (bytes | str): The input bytes to decode.
+        data (bytes | bytearray | memoryview | str): The input payload to decode.
+            Any other value is reported as an unreadable input, and the root
+            default is returned.
         model_or_decoder: The target type to decode into, or a ``msgspec.json.Decoder`` instance,
             which decodes the payload as it is. A ``msgspec.msgpack.Decoder`` is rejected with TypeError.
         utf8_error: The error handling scheme to use for the handling of decoding errors.
@@ -1390,6 +1392,14 @@ def load_json_with_default(
                 continue
             else:
                 return _handle_root_error(model, error, guess_default=guess_default)
+        except Exception as error:
+            # A bare exception means either the payload or the model can not be
+            # read at all; the model probe tells the caller's bug from bad data.
+            # A decoder was built from a model msgspec accepted, so only a
+            # typehint is asked
+            if decoder is None and not is_model_supported(model):
+                raise
+            return _handle_root_error(model, error, guess_default=guess_default)
 
     # this shouldn't happen
     result = get_default(model, guess_default=guess_default, return_obj=True)
@@ -1447,7 +1457,9 @@ def load_msgpack_with_default(
     by injecting many bad strings.
 
     Args:
-        data (bytes): The input bytes to decode.
+        data (bytes | bytearray | memoryview): The input payload to decode.
+            Any other value is reported as an unreadable input, and the root
+            default is returned.
         model_or_decoder: The target type to decode into, or a ``msgspec.msgpack.Decoder`` instance,
             which decodes the payload as it is. A ``msgspec.json.Decoder`` is rejected with TypeError.
         utf8_error: The error handling scheme for invalid UTF-8 in string payloads.
@@ -1492,6 +1504,14 @@ def load_msgpack_with_default(
         # Handed to the repair below, which works from this failure: a payload
         # that decodes as it is never allocates any of it, and the bytes are not
         # decoded once more just to raise the same error again
+        error = failure
+    except Exception as failure:
+        # A bare exception means either the payload or the model can not be
+        # read at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model):
+            raise
         error = failure
 
     unicode_errors: List[ErrorInfoDetail] = []
@@ -1693,7 +1713,7 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
         tuple[Any, List[ErrorInfoDetail]]: (result, errors) validated result and a
             list of collected errors. See load_json_with_default for the details.
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), []
     except ValidationError as e:
@@ -1715,3 +1735,11 @@ def convert_with_default(data, model_or_decoder, *, guess_default=False, **kwarg
         return _handle_obj_repair(
             data, model, e, guess_default=guess_default, kwargs=options,
             undo=_RepairJournal(restorable=True))
+    except Exception as e:
+        # A bare exception means either the value or the model can not be read
+        # at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model, options):
+            raise
+        return _handle_root_error(model, e, guess_default=guess_default)

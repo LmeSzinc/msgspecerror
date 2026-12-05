@@ -174,17 +174,29 @@ class TestDecodeErrors:
             decode_json(payload, type=Req)
 
 
-class TestCallerBugRaises:
-    """A wrong argument is a bug, not bad data, so it is not converted."""
+class TestUnreadablePayloadIsData:
+    """A payload type the codec can not read is a data error, not a caller bug."""
 
     def test_msgpack_str_payload(self):
-        with pytest.raises(TypeError):
-            load_msgpack_with_error('abc', Req)
+        result, error = load_msgpack_with_error('abc', Req)
+
+        assert result is NODEFAULT
+        assert error.type is ErrorType.INPUT_REJECTED
+        assert error.loc == ()
 
     def test_msgpack_str_payload_detail(self):
         from msgspecerror import load_msgpack_with_error_detail
-        with pytest.raises(TypeError):
-            load_msgpack_with_error_detail('abc', Req)
+
+        result, detail = load_msgpack_with_error_detail('abc', Req)
+
+        assert result is NODEFAULT
+        assert detail.type is ErrorType.INPUT_REJECTED
+        assert detail.loc_resolved is False
+        assert detail.error_value_resolved is False
+
+
+class TestCallerBugRaises:
+    """A wrong argument is a bug, not bad data, so it is not converted."""
 
     @pytest.mark.parametrize('bad_model', [
         12345,        # not a type at all

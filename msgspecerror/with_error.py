@@ -21,9 +21,10 @@ from msgspec.msgpack import Decoder as MsgpackDecoder, decode as decode_msgpack
 
 from .const import DECODE_ERRORS, MSG_RAW_FROM_MEMORY, T_NODEFAULT, ErrorType, T_json_data, T_msgpack_data
 from .locate import (
-    _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence, _validate_entry
+    _can_read_field, _find_failing_dict_key, _find_failing_dict_value, _get_index_model, _is_mapping, _is_sequence,
+    _validate_entry
 )
-from .parse_decoder import _type_error, get_decoder_model
+from .parse_decoder import _type_error, get_decoder_model, is_model_supported, probe_model
 from .parse_error import (
     _MISSING_FIELD, _UNKNOWN_FIELD, ErrorInfo, ErrorInfoDetail, _parse_msgspec_error_with_path, _render_error,
     is_invalid_utf8_decode_error, parse_msgspec_error
@@ -430,16 +431,22 @@ def _resolve_loc(loc, data, model, options, error_type=None, text=''):
                     # e.g. a field missing from the data
                     return _missing_value([part, *parts], keys, error_type)
             elif options.get('from_attributes'):
+                if not _can_read_field(obj, part):
+                    # msgspec does not read a field of this value: it decodes it,
+                    # or it refuses the field read itself. `getattr` may still
+                    # answer (`abc.upper` is a method), and that answer is no
+                    # evidence that the message names this field
+                    return NODEFAULT
                 try:
                     child = getattr(obj, part)
                 except (AttributeError, TypeError):
                     # e.g. a field missing from the source object
                     return _missing_value([part, *parts], keys, error_type)
             else:
-                # The model is read by name, but the data is neither a mapping
-                # nor a source object, so no name can address it. That is the
-                # location, the data and the model disagreeing, not a field the
-                # data happens to be missing
+                # The model is read by name, but msgspec does not read the data
+                # that way: it is neither a mapping nor a source object, so no
+                # name can address it. That is the location, the data and the
+                # model disagreeing, not a field the data happens to be missing
                 return NODEFAULT
             keys.append(part)
             obj = value = child
@@ -467,7 +474,9 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
     the actual key, collecting the offending value on the way.
 
     It is read-only: `data` and `error` are never modified, and no exception is
-    raised for a location that doesn't match the data / model.
+    raised for a location that doesn't match the data / model. A model or an
+    option msgspec can not use is not a location question: that is a `TypeError`
+    here, like in every other entry of this package.
 
     Read-only does not mean side effect free. To find which entry failed, the
     entries around the error are validated again, so any user code the
@@ -497,6 +506,13 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             override the decoder ones. Pass whatever the failing call passed,
             e.g. `strict=False`: validation rules decide which entry fails, so
             a key searched with other rules can point at the wrong entry.
+
+    Raises:
+        TypeError: if `model_or_decoder` is a model or the options are an
+            argument msgspec refuses (`Type '...' is not supported`,
+            `dec_hook must be callable`). It is raised as msgspec raises it,
+            before anything is walked, so a caller never reads "the location
+            was not confirmed" out of a call whose model was never usable.
 
     Returns:
         ErrorInfoDetail: `loc` with every `...` / `...key` replaced by the real
@@ -543,11 +559,23 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
             print(detail.error_value)
             # ABC
     """
+    # The model and the options are part of the call, not of the data. A model
+    # msgspec can not use is a caller bug in every entry, so it is raised here
+    # before the early answers: a caller must not read "this error was already
+    # resolved" from a call whose model was never usable. A decoder was built
+    # from a model msgspec accepted, so only a typehint is asked.
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    if decoder is None:
+        refusal = probe_model(model, options)
+        if refusal is not None:
+            raise refusal
+
     if isinstance(error, ErrorInfoDetail) and error.loc_resolved and error.error_value_resolved:
         # Fully resolved, walking again can not add anything. It is still a
         # value that leaves the package, so a caller-built detail is rendered
         # like one of ours; ours hold no marker and come back as they are.
         return _render_error(error)
+
     if isinstance(error, ErrorInfo):
         # The error is the caller's: an internal caller passes what the parse
         # layer returned, a caller of this function may have built it by hand.
@@ -580,7 +608,6 @@ def resolve_error(error, data, model_or_decoder, **kwargs):
         # together with the path text it was split from
         error, text = _parse_msgspec_error_with_path(error)
 
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     return _resolve_error_with(error, data, model, options, text)
 
 
@@ -606,6 +633,11 @@ def _resolve_error_with(error, data, model, options, text=''):
         ErrorInfoDetail: The same result `resolve_error()` reports
     """
     loc = error.loc
+    if error.type is ErrorType.INPUT_REJECTED:
+        # A verdict about the call does not locate anything: it may or may not be
+        # a root error, and the whole data is not the offending value
+        return ErrorInfoDetail(
+            msg=error.msg, type=error.type, loc=_render_loc(loc), ctx=error.ctx, loc_resolved=False)
     # No blanket handler here: a loc that does not match the data / model is
     # answered with NODEFAULT at every step of the walk, and anything else that
     # escapes is a bug of ours. Swallowing it would hide that bug from the
@@ -684,10 +716,18 @@ def convert_with_error(data, model_or_decoder, **kwargs):
         tuple[Any, ErrorInfo | NODEFAULT]: (obj, NODEFAULT) on success,
             (NODEFAULT, error) on failure
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
+        return NODEFAULT, parse_msgspec_error(e)
+    except Exception as e:
+        # A bare exception means either the value or the model can not be read
+        # at all; the model probe tells the caller's bug from bad data. A
+        # decoder was built from a model msgspec accepted, so only a typehint
+        # is asked
+        if decoder is None and not is_model_supported(model, options):
+            raise
         return NODEFAULT, parse_msgspec_error(e)
 
 
@@ -710,15 +750,16 @@ def load_json_with_error(data, model_or_decoder):
     Decode a json payload, returning the first error instead of raising.
 
     This function never raises for bad data: a validation failure, a malformed
-    or truncated payload and an invalid utf-8 all come back as an ErrorInfo.
-    The location is left as msgspec reports it, so dict entries keep the
-    `...` / `...key` placeholder. Use load_json_with_error_detail() to get the
-    concrete key. A TypeError is still raised for a wrong argument, such as an
-    illegal type hint or a msgpack decoder, since that is a caller bug rather
-    than bad data.
+    or truncated payload, an invalid utf-8 and a payload type the decoder can
+    not read all come back as an ErrorInfo. The location is left as msgspec
+    reports it, so dict entries keep the `...` / `...key` placeholder. Use
+    load_json_with_error_detail() to get the concrete key. A TypeError is still
+    raised for a wrong argument, such as an illegal type hint or a msgpack
+    decoder, since that is a caller bug rather than bad data.
 
     Args:
-        data (bytes | bytearray | memoryview | str): Json payload
+        data (bytes | bytearray | memoryview | str): Json payload. Any other
+            value is reported as an unreadable input
         model_or_decoder: The target type to decode into, or a
             msgspec.json.Decoder, which decodes the payload as it is. A msgpack
             decoder raises TypeError.
@@ -749,6 +790,13 @@ def load_json_with_error(data, model_or_decoder):
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
         return NODEFAULT, parse_msgspec_error(e)
+    except Exception as e:
+        # A payload type the decoder can not read is bad data, not a caller bug;
+        # only a model / option msgspec refuses is still raised. A decoder was
+        # built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
+            raise
+        return NODEFAULT, parse_msgspec_error(e)
 
 
 @overload
@@ -770,15 +818,16 @@ def load_msgpack_with_error(data, model_or_decoder):
     Decode a msgpack payload, returning the first error instead of raising.
 
     This function never raises for bad data: a validation failure, a malformed
-    or truncated payload and an invalid utf-8 all come back as an ErrorInfo.
-    The location is left as msgspec reports it, so dict entries keep the
-    `...` / `...key` placeholder. Use load_msgpack_with_error_detail() to get
-    the concrete key. A TypeError is still raised for a wrong argument, such as
-    an illegal type hint, a str payload or a json decoder, since that is a
-    caller bug rather than bad data.
+    or truncated payload, an invalid utf-8 and a payload type the decoder can
+    not read all come back as an ErrorInfo. The location is left as msgspec
+    reports it, so dict entries keep the `...` / `...key` placeholder. Use
+    load_msgpack_with_error_detail() to get the concrete key. A TypeError is
+    still raised for a wrong argument, such as an illegal type hint or a json
+    decoder, since that is a caller bug rather than bad data.
 
     Args:
-        data (bytes | bytearray | memoryview): Msgpack payload
+        data (bytes | bytearray | memoryview): Msgpack payload. Any other value
+            is reported as an unreadable input
         model_or_decoder: The target type to decode into, or a
             msgspec.msgpack.Decoder, which decodes the payload as it is. A json
             decoder raises TypeError.
@@ -808,6 +857,13 @@ def load_msgpack_with_error(data, model_or_decoder):
             return decode_msgpack(data, type=model), NODEFAULT
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
+        return NODEFAULT, parse_msgspec_error(e)
+    except Exception as e:
+        # A payload type the decoder can not read is bad data, not a caller bug;
+        # only a model / option msgspec refuses is still raised. A decoder was
+        # built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
+            raise
         return NODEFAULT, parse_msgspec_error(e)
 
 
@@ -859,11 +915,19 @@ def convert_with_error_detail(data, model_or_decoder, **kwargs):
         tuple[Any, ErrorInfoDetail | NODEFAULT]: (obj, NODEFAULT) on success,
             (NODEFAULT, detail) on failure
     """
-    _, model, options = get_decoder_model(model_or_decoder, options=kwargs)
+    decoder, model, options = get_decoder_model(model_or_decoder, options=kwargs)
     try:
         return convert(data, type=model, **options), NODEFAULT
     except ValidationError as e:
         error, text = _parse_msgspec_error_with_path(e)
+    except Exception as e:
+        # A bare exception means either the value or the model can not be read
+        # at all; the model probe tells the caller's bug from bad data. There is
+        # no verdict to walk: the error located nothing. A decoder was built
+        # from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model, options):
+            raise
+        return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 
     # Only `convert` reports here, and it rejects an already decoded object at a
     # `msgspec.Raw` field, so a raw-shaped error is that artifact and not a data
@@ -920,7 +984,8 @@ def load_json_with_error_detail(data, model_or_decoder):
     well, and its side effects happen a second time. See resolve_error().
 
     Args:
-        data (bytes | bytearray | memoryview | str): Json payload
+        data (bytes | bytearray | memoryview | str): Json payload. Any other
+            value is reported as an unreadable input
         model_or_decoder: The target type to decode into, or a
             msgspec.json.Decoder, which decodes the payload as it is. A msgpack
             decoder raises TypeError.
@@ -949,6 +1014,14 @@ def load_json_with_error_detail(data, model_or_decoder):
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
         error, text = _parse_msgspec_error_with_path(e)
+    except Exception as e:
+        # A payload type the decoder can not read is bad data, not a caller bug;
+        # only a model / option msgspec refuses is still raised. Nothing was
+        # decoded, so there is no value to walk and nothing to locate. A decoder
+        # was built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
+            raise
+        return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain
@@ -1087,7 +1160,8 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
     well, and its side effects happen a second time. See resolve_error().
 
     Args:
-        data (bytes | bytearray | memoryview): Msgpack payload
+        data (bytes | bytearray | memoryview): Msgpack payload. Any other value
+            is reported as an unreadable input
         model_or_decoder: The target type to decode into, or a
             msgspec.msgpack.Decoder, which decodes the payload as it is. A json
             decoder raises TypeError.
@@ -1116,6 +1190,14 @@ def load_msgpack_with_error_detail(data, model_or_decoder):
         return decoder.decode(data), NODEFAULT
     except DECODE_ERRORS as e:
         error, text = _parse_msgspec_error_with_path(e)
+    except Exception as e:
+        # A payload type the decoder can not read is bad data, not a caller bug;
+        # only a model / option msgspec refuses is still raised. Nothing was
+        # decoded, so there is no value to walk and nothing to locate. A decoder
+        # was built from a model msgspec accepted, so only a typehint is asked
+        if decoder is None and not is_model_supported(model):
+            raise
+        return NODEFAULT, _unresolved_detail(parse_msgspec_error(e), ())
 
     # The key search must validate with the rules the payload was decoded with,
     # and nothing but that search reads them: the happy path above is a plain

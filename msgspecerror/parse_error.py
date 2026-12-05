@@ -1,6 +1,6 @@
 from typing import Any, Tuple, Union
 
-from msgspec import NODEFAULT, UNSET, Struct, field, to_builtins
+from msgspec import DecodeError, NODEFAULT, UNSET, Struct, field, to_builtins
 
 from .const import MSG_INVALID_UTF8, MSGSPEC_0_22_PLUS, ErrorType
 from .parse_ctx import ErrorCtx, KEY_got, get_length_ctx, get_number_ctx, get_pattern_ctx
@@ -530,21 +530,62 @@ def _parse_msgspec_error_with_path(error):
             the path text as msgspec wrote it, '' when the message carries no path
     """
     msg = str(error)
-    marked, text = _parse_error_path(msg)
     # msgspec wraps a ValueError / TypeError raised by user code in a
     # `ValidationError` and sets the original exception as the cause, see
     # `ms_maybe_wrap_validation_error()`. Such a message is the user's own text,
     # not one of msgspec's, so classifying it by its shape would be wrong: a
     # `dec_hook` that raises `ValueError('Expected `raw`, got `int`')` must not
-    # be read as a raw field rejection.
+    # be read as a raw field rejection. msgspec still appends the path it
+    # reached, so the location is parsed like any other.
     if getattr(error, '__cause__', None) is not None:
+        marked, text = _parse_error_path(msg)
         result = ErrorInfo(msg=msg, type=ErrorType.WRAPPED_ERROR)
+    elif _is_unreadable_input_error(error):
+        # A bare TypeError / BufferError / ValueError is how a codec refuses a
+        # value it can not read at all: a non-buffer payload, a non-contiguous
+        # or released view, an object convert can not index. msgspec stopped
+        # before it read a value, so this verdict carries no path: there is
+        # nothing to split off and the error points at no location.
+        return ErrorInfo(msg=msg, type=ErrorType.INPUT_REJECTED), ''
     else:
         # The type is decided on the marked location: it compares segments to
         # the text msgspec writes, and `_make_error()` knows both spellings
+        marked, text = _parse_error_path(msg)
         result = get_error_type(msg, marked)
     result.loc = marked
     return result, text
+
+
+def _is_unreadable_input_error(error):
+    """
+    Check whether an exception is the codec refusing the value it was given.
+
+    A model or an argument msgspec does not support is raised as a bare
+    `TypeError` as well, so the caller has to probe the model before it treats
+    one of these as a data error. This function only answers the shape of the
+    exception; `parse_msgspec_error()` reports the verdict as `INPUT_REJECTED`.
+
+    `UnicodeDecodeError` / `UnicodeEncodeError` are `ValueError` subclasses but
+    carry a verdict on the text of the payload, so they are classified by their
+    message like before. A string is not an exception and keeps the text based
+    classification it had.
+
+    Args:
+        error (str | Exception): The value the parse layer was handed
+
+    Returns:
+        bool: True for a bare exception that means "this value could not be read"
+    """
+    if isinstance(error, DecodeError):
+        # msgspec's own verdict on the data, classified by its message. Both
+        # `DecodeError` and `ValidationError` are `ValueError` subclasses, so
+        # this branch has to come first
+        return False
+    if isinstance(error, (TypeError, BufferError)):
+        return True
+    if isinstance(error, ValueError) and not isinstance(error, UnicodeError):
+        return True
+    return False
 
 
 def _render_error(error):
@@ -590,7 +631,10 @@ def parse_msgspec_error(error: Union[str, Exception]) -> ErrorInfo:
         error (str | Exception): The raw error message or a
             msgspec.ValidationError instance. An exception carrying a `__cause__`
             is a message from user code wrapped by msgspec, so it is reported as
-            `WRAPPED_ERROR` rather than classified by its text.
+            `WRAPPED_ERROR` rather than classified by its text. A bare
+            `TypeError` / `BufferError` / `ValueError` is the codec refusing a
+            value it can not read at all, so it is reported as `INPUT_REJECTED`
+            and carries no location.
 
     Returns:
         ErrorInfo: Structured error with type, location, and context.
